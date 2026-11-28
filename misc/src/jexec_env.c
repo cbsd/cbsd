@@ -18,6 +18,9 @@
 // The directory (-d) is a path inside the jail, so chdir happens after
 // attach, while the process is still root. -U is looked up after attach,
 // in the jail's passwd.
+#ifndef __FreeBSD__
+#define _GNU_SOURCE	/* setns(2) on Linux */
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -29,12 +32,21 @@
 
 /* DragonFly's compiler also defines __FreeBSD__ (as 4). It has no libjail
  * and no login_cap, and the Makefile therefore does not link -ljail -lutil. */
-#if defined(__FreeBSD__) && !defined(__DragonFly__)
+#if defined(__linux__)
+#include <dirent.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
+#include <sched.h>
+#include <sys/stat.h>
+#define JEXEC_NS_AVAIL 1
+#elif defined(__FreeBSD__) && !defined(__DragonFly__)
 #include <sys/param.h>
 #include <sys/jail.h>
 #include <jail.h>
 #include <pwd.h>
 #include <login_cap.h>
+#define JEXEC_NS_AVAIL 1
 #endif
 
 #define ENV_PATH_LEN	512
@@ -158,13 +170,180 @@ drop_privs(const char *user)
 	endpwent();
 	return 0;
 }
+#elif defined(__linux__)
+/* Linux cgroup containers: find the container init pid ( a process in a
+ * non-host pid namespace under the container cgroup ), then setns(2) into
+ * its mount/uts/ipc/net/pid namespaces - the setns(2) equivalent of
+ * jail_attach(2). All namespace fds are opened before the first setns:
+ * after the mount namespace switch, /proc belongs to the container. */
+#define JEXEC_CG_SLICE	"/sys/fs/cgroup/cbsd.slice"
+#define JEXEC_NS_ORDER	{ "mnt", "uts", "ipc", "net", "pid" }
+
+static int
+read_pidns_id(pid_t pid, char *buf, size_t len)
+{
+	char path[64];
+	ssize_t n;
+
+	snprintf(path, sizeof(path), "/proc/%d/ns/pid", (int)pid);
+	n = readlink(path, buf, len - 1);
+	if (n < 0)
+		return -1;
+	buf[n] = '\0';
+	return 0;
+}
+
+/* Depth-first scan of the container cgroup subtree. The init pid may sit
+ * in a sub-cgroup ( systemd init.scope ), so plain cgroup.procs is not
+ * always enough. */
+static int
+scan_cgroup_procs(const char *cgpath, const char *hostns, pid_t *out)
+{
+	char procs[PATH_MAX];
+	char line[64];
+	FILE *fp;
+	DIR *d;
+	struct dirent *de;
+	struct stat st;
+	char sub[PATH_MAX];
+	pid_t pid;
+
+	snprintf(procs, sizeof(procs), "%s/cgroup.procs", cgpath);
+	fp = fopen(procs, "r");
+	if (fp != NULL) {
+		while (fgets(line, sizeof(line), fp) != NULL) {
+			char nsid[64];
+			pid = (pid_t)strtol(line, NULL, 10);
+			if (pid <= 0)
+				continue;
+			if (read_pidns_id(pid, nsid, sizeof(nsid)) != 0)
+				continue;
+			if (strcmp(nsid, hostns) != 0) {
+				fclose(fp);
+				*out = pid;
+				return 0;
+			}
+		}
+		fclose(fp);
+	}
+
+	d = opendir(cgpath);
+	if (d == NULL)
+		return -1;
+	while ((de = readdir(d)) != NULL) {
+		if (de->d_name[0] == '.')
+			continue;
+		snprintf(sub, sizeof(sub), "%s/%s", cgpath, de->d_name);
+		if (stat(sub, &st) != 0 || !S_ISDIR(st.st_mode))
+			continue;
+		if (scan_cgroup_procs(sub, hostns, out) == 0) {
+			closedir(d);
+			return 0;
+		}
+	}
+	closedir(d);
+	return -1;
+}
+
+static int
+enter_jail(const char *jname, const char *dir)
+{
+	char cgpath[PATH_MAX];
+	char hostns[64];
+	char nspath[5][64];
+	const char *nsname[] = JEXEC_NS_ORDER;
+	int nsfd[5];
+	size_t i;
+	pid_t pid;
+
+	if (jname == NULL || jname[0] == '\0' ||
+	    strchr(jname, '/') != NULL) {
+		fprintf(stderr, "jexec_env: invalid container name\n");
+		return -1;
+	}
+	snprintf(cgpath, sizeof(cgpath), JEXEC_CG_SLICE "/%s.scope", jname);
+	if (read_pidns_id(getpid(), hostns, sizeof(hostns)) != 0) {
+		perror("jexec_env: readlink /proc/self/ns/pid");
+		return -1;
+	}
+	if (scan_cgroup_procs(cgpath, hostns, &pid) != 0) {
+		fprintf(stderr, "jexec_env: %s: no running container process\n",
+		    jname);
+		return -1;
+	}
+
+	for (i = 0; i < 5; i++) {
+		snprintf(nspath[i], sizeof(nspath[i]), "/proc/%d/ns/%s",
+		    (int)pid, nsname[i]);
+		nsfd[i] = open(nspath[i], O_RDONLY | O_CLOEXEC);
+		if (nsfd[i] < 0) {
+			fprintf(stderr, "jexec_env: open %s: %s\n", nspath[i],
+			    strerror(errno));
+			while (i-- > 0)
+				close(nsfd[i]);
+			return -1;
+		}
+	}
+	for (i = 0; i < 5; i++) {
+		if (setns(nsfd[i], 0) != 0) {
+			fprintf(stderr, "jexec_env: setns %s: %s\n", nsname[i],
+			    strerror(errno));
+			while (i < 5)
+				close(nsfd[i++]);
+			return -1;
+		}
+		close(nsfd[i]);
+	}
+	/* setns(mnt) invalidates the old cwd; the container root is "/" */
+	if (chdir("/") != 0) {
+		perror("jexec_env: chdir: /");
+		return -1;
+	}
+	if (dir != NULL && dir[0] != '\0' && chdir(dir) != 0) {
+		fprintf(stderr, "jexec_env: chdir: %s: %s\n", dir,
+		    strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
+static int
+drop_privs(const char *user)
+{
+	struct passwd *pwd;
+	gid_t gid;
+
+	pwd = getpwnam(user);
+	if (pwd == NULL) {
+		fprintf(stderr, "jexec_env: %s: no such user\n", user);
+		return -1;
+	}
+	gid = pwd->pw_gid;
+	if (initgroups(pwd->pw_name, gid) != 0) {
+		perror("jexec_env: initgroups");
+		endpwent();
+		return -1;
+	}
+	if (setgid(gid) != 0) {
+		perror("jexec_env: setgid");
+		endpwent();
+		return -1;
+	}
+	if (setuid(pwd->pw_uid) != 0) {
+		perror("jexec_env: setuid");
+		endpwent();
+		return -1;
+	}
+	endpwent();
+	return 0;
+}
 #else
 static int
 enter_jail(const char *jname, const char *dir)
 {
 	(void)jname;
 	(void)dir;
-	fprintf(stderr, "jexec_env: jail entry is supported on FreeBSD only\n");
+	fprintf(stderr, "jexec_env: jail entry is not supported on this platform\n");
 	return -1;
 }
 
@@ -172,7 +351,7 @@ static int
 drop_privs(const char *user)
 {
 	(void)user;
-	fprintf(stderr, "jexec_env: jail entry is supported on FreeBSD only\n");
+	fprintf(stderr, "jexec_env: jail entry is not supported on this platform\n");
 	return -1;
 }
 #endif
