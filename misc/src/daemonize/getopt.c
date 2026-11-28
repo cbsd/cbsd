@@ -63,7 +63,7 @@ x_getopt(int argc, char **argv, const char *opts)
 {
 	static int sp = 1;
 	register int c;
-	register char *cp;
+	register const char *cp;
 
 	if(sp == 1) {
 		if(x_optind >= argc ||

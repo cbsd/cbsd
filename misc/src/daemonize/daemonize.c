@@ -136,7 +136,7 @@ static void usage(char *prog)
  */
 static void add_to_env(char opt, const char *envvar)
 {
-    char *eq = strchr(envvar, '=');
+    const char *eq = strchr(envvar, '=');
     if (eq == NULL)
         die("Argument to -%c (\"%s\") is not of the form name=value.\n",
             opt, envvar);
@@ -151,8 +151,7 @@ static void add_to_env(char opt, const char *envvar)
     *name = '\0';
     *value = '\0';
     (void) strncat(name, envvar, name_len);
-    eq++;
-    (void) strncat(value, eq, val_len);
+    (void) strncat(value, eq + 1, val_len);
     setenv(name, value, 1);
     free(name);
     free(value);
