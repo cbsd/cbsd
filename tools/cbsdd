@@ -8,6 +8,7 @@ EXTHELP="wf_taskd"
 
 . ${subrdir}/nc.subr
 cixinit
+set -x
 . ${system}
 : "${reload:=0}"
 . ${tools}
@@ -210,7 +211,20 @@ retrinv_loop=0
 
 #store pid
 echo $$ > ${workdir}/var/run/cbsdd.pid
-trap "${RM_CMD} -f ${workdir}/var/run/cbsdd.pid" HUP INT QUIT ABRT KILL ALRM TERM BUS EXIT
+# NB: the trap must EXIT: without it the shell swallows TERM and keeps
+# looping ( systemd then SIGKILLs us and the containers keep running ).
+# Signals during the cbsd_fwatch builtin are delivered after it returns
+# ( up to loop_timeout seconds ) - unit TimeoutStopSec must exceed that.
+# The graceful stop pass ( jails-astart stop ) runs HERE, synchronously:
+# with unit KillMode=control-group systemd TERMs the whole tree and
+# waits for it, so containers are stopped before deactivation. The
+# flock-losing competing instance dies inside exec ( before the trap )
+# and never double-stops. NB: cbsdsh strips foreign environment vars
+# ( do not pass flags to the stop pass via env ) and CIX_BIN is empty
+# here - jails-astart resolves its own interpreter via the CIX_SHELL
+# guard. FreeBSD rc.d calls jails-astart stop via cbsdd_prestop instead.
+trap "${RM_CMD} -f ${workdir}/var/run/cbsdd.pid; ${CIX_DISTDIR}/rc.d/jails-astart stop >/dev/null 2>&1; exit 0" HUP INT QUIT ABRT ALRM TERM BUS
+trap "${RM_CMD} -f ${workdir}/var/run/cbsdd.pid" EXIT
 
 # single instance guard: two dispatchers race on the same taskd rows
 case "${_CBSD_INSTANCE_LOCKED}" in
