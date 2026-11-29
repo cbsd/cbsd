@@ -23,6 +23,7 @@
 #include <pwd.h>
 #include <stdarg.h>
 #include <fcntl.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <sys/file.h>
 #include "config.h"
@@ -530,6 +531,36 @@ int main(int argc, char **argv)
 
     if (getenv("PATH") == NULL)
         setenv("PATH","/usr/local/sbin:/sbin:/bin:/usr/sbin:/usr/bin", 1);
+
+    /*
+      Close inherited descriptors beyond stdio. Callers may run under
+      a parent that holds locks ( e.g. flock-based single-instance
+      guards ): without this, the lock fd leaks into the daemon and
+      all of its children, keeping the lock alive far beyond the
+      parent's lifetime.
+    */
+#ifdef __linux__
+    {
+        DIR           *dp = opendir ( "/proc/self/fd" );
+        struct dirent *de;
+        int            selffd = -1;
+
+        if (dp != NULL)
+        {
+            selffd = dirfd ( dp );
+            while ( (de = readdir ( dp )) != NULL )
+            {
+                int fd = atoi ( de->d_name );
+
+                if (fd > STDERR_FILENO && fd != selffd)
+                    close ( fd );
+            }
+            closedir ( dp );
+        }
+    }
+#else
+    closefrom ( STDERR_FILENO + 1 );
+#endif
 
     execvp(cmd[0], cmd);
 
