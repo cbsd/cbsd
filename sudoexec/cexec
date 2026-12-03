@@ -1,0 +1,147 @@
+#!/usr/bin/env cbsd
+# shellcheck shell=sh disable=2086,1090,2154,2166,3043,1091,2034
+#v0.2
+CIXARG=""
+CIXOPTARG="jname dir user environment"
+MYDESC="Execute command inside running cgroup container"
+CBSDMODULE="cgroup"
+ADDHELP="
+${H3_COLOR}Description${N0_COLOR}:
+
+ Execute a command inside a running Linux cgroup container by entering
+ its pid/mount/uts/ipc namespaces (nsenter(1)). Words after the options
+ are the program and its arguments inside the container; they are passed
+ through unchanged. Without arguments an interactive login shell is
+ started. Without jname - interactive selection of a running container.
+
+ Non-native architecture containers are entered through qemu-user
+ emulation when available on the host ( qemu-user-static ).
+
+${H3_COLOR}Options${N0_COLOR}:
+
+ ${N2_COLOR}jname${N0_COLOR}       - target container ( interactive selection when omitted );
+ ${N2_COLOR}dir${N0_COLOR}         - change current directory in container before execute
+                 ( default: '/' );
+ ${N2_COLOR}user${N0_COLOR}        - execute a command as another user. Default is 'root';
+ ${N2_COLOR}environment${N0_COLOR} - pass environment. Repeat the option for each variable:
+                 environment=\"FOO=bar\" environment=\"VAR1=boo\"
+                 A value may contain spaces, or be a path to an env file.
+
+${H3_COLOR}Examples${N0_COLOR}:
+
+ # cbsd cexec
+ # cbsd cexec jname=c1 ip addr
+ # cbsd cexec jname=c1 dir=/tmp user=nobody whoami
+ # cbsd cexec jname=c1 environment=\"VAR1=var1\" -- /bin/sh -c \"hostname; ls -la\"
+ # printf 'hello\n' | cbsd cexec jname=c1 -- cat
+
+${H3_COLOR}See also${N0_COLOR}:
+
+ cbsd clogin --help
+
+"
+
+. ${subrdir}/nc.subr
+. ${tools}
+. ${strings}
+. ${CIX_DISTDIR}/cgroupctl/cgroup.subr
+
+user=
+ouser=
+dir=
+odir=
+
+# environment= may be repeated; cixinit -j keeps every value in CIX_JSON_ARGS.
+CIXMULTIARG="environment"
+cixinit -j
+
+[ -z "${jname}" ] && jname="$1"
+
+if [ -z "${jname}" ]; then
+	select_jail_by_list -s "List of online cgroup containers" -a "On" -e cls -r ${sqlreplica}
+fi
+[ -z "${jname}" ] && err 1 "${N1_COLOR}cexec: please specify jname=${N0_COLOR}"
+
+capture _jid cgroup_running_container "${jname}"
+_ret=$?
+# NB: capture normalizes any non-zero function exit to 1, so the
+# "no such container" case is detected by an empty jid
+if [ -z "${_jid}" ]; then
+	err 1 "${N1_COLOR}cexec: no such cgroup container: ${N2_COLOR}${jname}${N0_COLOR}"
+fi
+[ "${_jid}" = "0" ] && err 1 "${N1_COLOR}cexec: ${N2_COLOR}${jname}${N0_COLOR}${N1_COLOR} is not running${N0_COLOR}"
+
+# live rootfs view of the running container init
+_path="/proc/${_jid}/root"
+[ -d "${_path}" ] || err 1 "${N1_COLOR}cexec: cannot access container root${N0_COLOR}"
+
+[ -n "${ouser}" ] && user="${ouser}"
+[ -z "${user}" ] && user="root"
+
+# uid/gid of the target user inside the container
+_uid=0
+_gid=0
+if [ "${user}" != "root" ]; then
+	capture _uid ${AWK_CMD} -F: -v u="${user}" '$1==u{print $3}' "${_path}/etc/passwd"
+	capture _gid ${AWK_CMD} -F: -v u="${user}" '$1==u{print $4}' "${_path}/etc/passwd"
+	[ -z "${_uid}" ] && err 1 "${N1_COLOR}cexec: no such user in ${jname}: ${N2_COLOR}${user}${N0_COLOR}"
+fi
+
+[ -n "${odir}" ] && dir="${odir}"
+[ -z "${dir}" ] && dir="/"
+case "${dir}" in
+	/*) ;;
+	*) dir="/" ;;
+esac
+
+# environment= values: pass through as exported variables; a value that
+# points to a readable file is treated as an env file ( KEY=VALUE lines )
+for _v in "${CIX_JSON_ARGS@.kw.environment[]?}"; do
+	[ -z "${_v}" ] && continue
+	if [ -r "${_v}" ]; then
+		while read -r _line; do
+			case "${_line}" in
+				""|\#*) continue ;;
+			esac
+			export "${_line}"
+		done < "${_v}"
+	else
+		export "${_v}"
+	fi
+done
+
+# arguments after options ( or after -- )
+set -- "${CIX_JSON_ARGS@.argv[]?}"
+
+# guest arch: ELF of the container init process
+capture _initbin readlink "/proc/${_jid}/exe"
+capture _guest cgroup_elf_arch "${_initbin}"
+[ -z "${_guest}" ] && capture _guest cgroup_host_arch
+capture _qpfx cgroup_qemu_prefix "$( cgroup_jdir ${jname} )" "${_path}" "${_guest}"
+_ret=$?
+[ ${_ret} -ne 0 ] && err 1 "${N1_COLOR}cexec: ${N2_COLOR}${_qpfx}${N0_COLOR}"
+
+cbsdlogger NOTICE "cexec: exec into ${jname}: user=${user} dir=${dir}: $*"
+
+if [ $# -eq 0 ]; then
+	# interactive: prefer bash, fallback sh, login shell
+	if [ -x "${_path}/bin/bash" ]; then
+		set -- "/bin/bash" "-l"
+	else
+		set -- "/bin/sh" "-l"
+	fi
+fi
+
+if [ "${dir}" != "/" ]; then
+	# shell wrapper for cd: the wrapper shell itself must be
+	# emulated too when the container arch is non-native
+	if [ -n "${_qpfx}" ]; then
+		set -- ${_qpfx} /bin/sh -c "cd '${dir}' 2>/dev/null; exec ${_qpfx} \"\$@\"" -- "$@"
+	else
+		set -- /bin/sh -c "cd '${dir}' 2>/dev/null; exec \"\$@\"" -- "$@"
+	fi
+elif [ -n "${_qpfx}" ]; then
+	set -- ${_qpfx} "$@"
+fi
+
+exec nsenter -t ${_jid} -m -u -i -n -p --setuid ${_uid} --setgid ${_gid} "$@"

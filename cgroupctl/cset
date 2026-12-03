@@ -1,0 +1,197 @@
+#!/usr/bin/env cbsd
+#v0.2
+CBSDMODULE="cgroup"
+CIXARG="jname"
+CIXOPTARG="jname"
+MYDESC="Set cgroup container parameters"
+ADDHELP="
+${H3_COLOR}Description${N0_COLOR}:
+
+Set parameters of a cgroup container. Two namespaces of keys are
+supported:
+
+ jails-table columns ( updated in the local SQLite3 jails row ):
+ astart, b_order, host_hostname, ip4_addr, interface, exec_start,
+ ver, arch, protected, hidden.
+
+ EAV tunables ( stored in cgroup_settings, see cgroupctl/share/cgroup-arg ):
+ known keys are validated by type; unknown keys are accepted
+ pass-through (LXC style) with a warning and applied at cstart only
+ when a matching cgroupfs file exists. A value of 'UNSET' removes
+ the key.
+
+Live containers need cstop/cstart ( or crestart ) to re-apply tunables.
+
+${H3_COLOR}Options${N0_COLOR}:
+
+ ${N2_COLOR}jname=${N0_COLOR}        - container name, multiple names and
+                           wildcards ( e.g. 'c*' ) are accepted.
+ ${N2_COLOR}<key>=<value>${N0_COLOR} - one or more parameters, e.g.
+                           astart=1 memory.max=1g.
+
+${H3_COLOR}Examples${N0_COLOR}:
+
+  # cbsd cset jname=c1 astart=1
+  # cbsd cset jname='c*' memory.max=1073741824 pids.max=256
+  # cbsd cset jname=c1 exec_start=\"/bin/sh -c 'sleep infinity'\"
+
+${H3_COLOR}See also${N0_COLOR}:
+
+  cbsd cget --help
+
+"
+
+. ${subrdir}/nc.subr
+. ${strings}
+. ${subrdir}/tools.subr		# for jname_is_multiple
+. ${CIX_DISTDIR}/cgroupctl/cgroup.subr
+. ${CIX_DISTDIR}/cgroupctl/share/cgroup-arg
+
+cixinit
+
+emulator="cgroup"	# for jname_is_multiple
+jname_is_multiple
+
+if [ -n "${jail_list}" ]; then
+	first=1
+	new_arg=
+
+	for i in ${@}; do
+		capture _is_jname substr --pos=0 --len=6 --str="${i}"
+		[ "${_is_jname}" = "jname=" ] && continue
+		if [ ${first} -eq 1 ]; then
+			new_arg="${i}"
+		else
+			new_arg="${new_arg} ${i}"
+		fi
+		first=0
+	done
+
+	for jname in ${jail_list}; do
+		/usr/local/bin/cbsd cset jname=${jname} ${new_arg}
+	done
+
+	exit 0
+fi
+
+[ -z "${jname}" ] && err 1 "cset: please specify jname="
+cbsdsqlro_vars local "SELECT COUNT(jname) FROM jails WHERE jname='${jname}' AND emulator='cgroup'" _cnt
+[ "${_cnt}" = "0" ] && err 1 "cset: no such cgroup container: ${jname}"
+[ -z "${CIX_OTHER_ARGS}" ] && err 1 "cset: nothing to set, use <key>=<value> pairs"
+
+# writable jails-table columns ( the rest goes to the EAV store )
+LOCALCOLS="astart b_order host_hostname ip4_addr interface exec_start ver arch protected hidden"
+
+cset_apply()
+{
+	local _pair _key _val _sqlval
+
+	_key="${1}"
+	_val="${2}"
+
+	[ -z "${_key}" ] && return 0
+
+	# NB: cbsdsh case does not support character classes in patterns,
+	# use grep for validation
+	if ! echo "${_key}" | ${GREP_CMD} -Eq '^[a-zA-Z0-9_.-]+$'; then
+		err 1 "cset: invalid key: ${_key}"
+	fi
+
+	# jails-table columns first
+	case " ${LOCALCOLS} " in
+		*" ${_key} "*)
+			case "${_key}" in
+				astart|protected|hidden)
+					[ "${_val}" != "0" ] && [ "${_val}" != "1" ] && \
+						err 1 "cset: ${_key}: only 0 or 1 allowed, got: ${_val}"
+					;;
+				b_order)
+					! is_number "${_val}" && err 1 "cset: b_order: not a number: ${_val}"
+					;;
+			esac
+			_sqlval=$( ${SED_CMD} "s/'/''/g" <<< "${_val}" )
+			cbsdsqlrw local "UPDATE jails SET ${_key}='${_sqlval}' WHERE jname='${jname}' AND emulator='cgroup'"
+			${ECHO} "[+] ${_key}=\"${_val}\" ( jails )"
+			return 0
+			;;
+	esac
+
+	# EAV tunables
+	case " ${CGARG} " in
+		*" ${_key} "*)
+			capture _type carg_type "${_key}"
+			case "${_type}" in
+				size|number)
+					if ! echo "${_val}" | ${GREP_CMD} -Eq '^max$|^[0-9]+[kKmMgGtT]?$'; then
+						err 1 "cset: ${_key}: value must be a number or size (e.g. 512m, 2g), got: ${_val}"
+					fi
+					;;
+				cpulist)
+					if ! echo "${_val}" | ${GREP_CMD} -Eq '^([0-9]+(-[0-9]+)?)(,[0-9]+(-[0-9]+)?)*$'; then
+						err 1 "cset: ${_key}: value must be a cpulist (e.g. 0-3 or 0,2), got: ${_val}"
+					fi
+					;;
+			esac
+			;;
+		*)
+			${ECHO} "[!] unknown key (stored pass-through, applied at cstart if cgroupfs supports it): ${_key}"
+			;;
+	esac
+
+	if [ "${_val}" = "UNSET" ]; then
+		cgroup_unset "${jname}" "${_key}"
+		${ECHO} "[+] ${_key} unset"
+	else
+		cgroup_set "${jname}" "${_key}" "${_val}"
+		${ECHO} "[+] ${_key}=\"${_val}\""
+	fi
+
+	# vnet <-> net.mode alias: keep both rows in sync (vnet=1 is the
+	# CBSD jail vnet= compatible alias for net.mode=exclusive)
+	if [ "${_key}" = "vnet" ] && [ "${_val}" != "UNSET" ]; then
+		case "${_val}" in
+			1|on|yes|true) _mm="exclusive" ;;
+			*) _mm="shared" ;;
+		esac
+		cgroup_set "${jname}" "net.mode" "${_mm}"
+	fi
+	if [ "${_key}" = "net.mode" ]; then
+		if [ "${_val}" = "exclusive" ]; then
+			cgroup_set "${jname}" "vnet" "1"
+		elif [ "${_val}" = "shared" ]; then
+			cgroup_set "${jname}" "vnet" "0"
+		fi
+	fi
+
+	return 0
+}
+
+# multi-word values: pieces without '=' continue the previous pair
+# ( see ccreate, cixinit splits key="one two" into raw pieces for
+# undeclared keys )
+_ckey=
+_cval=
+for _pair in ${CIX_OTHER_ARGS}; do
+	case "${_pair}" in
+		*=*) ;;
+		*)
+			[ -n "${_ckey}" ] || continue
+			_cval="${_cval} ${_pair}"
+			continue
+			;;
+	esac
+
+	if [ -n "${_ckey}" ]; then
+		cset_apply "${_ckey}" "${_cval}"
+		_ckey=
+		_cval=
+	fi
+
+	_ckey=${_pair%%=*}
+	_cval=${_pair#*=}
+done
+
+[ -n "${_ckey}" ] && cset_apply "${_ckey}" "${_cval}"
+
+# exit code 0 is nessesary for dot()
+exit 0

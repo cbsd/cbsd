@@ -1,0 +1,94 @@
+#!/usr/bin/env cbsd
+#v0.1
+CBSDMODULE="cgroup"
+CIXARG=""
+CIXOPTARG="jname"
+MYDESC="Copy files between host and cgroup container"
+ADDHELP="
+${H3_COLOR}Description${N0_COLOR}:
+
+Copy files between the host and a running Linux cgroup container.
+
+The container rootfs is an overlayfs (RO basejail + RW upper layer)
+mounted inside the container mount namespace, so it is not directly
+reachable under ~cbsd/jails. The live single-filesystem view is
+available on the host through the init process root:
+/proc/<init-pid>/root/ - this is the exact analog of the FreeBSD jail
+nullfs view: copy or edit through it and the change is immediately
+visible inside the container. ccp automates the path resolution.
+
+Note: do not edit the upper/ layer directly - it is the diff storage.
+Writing through the merged view ( via ccp or /proc/<pid>/root ) handles
+copy-up of base files and whiteouts on deletion automatically.
+
+${H3_COLOR}Options${N0_COLOR}:
+
+ ${N2_COLOR}push${N0_COLOR}  - copy host -> container: ccp jname=X push /host/src /container/dst
+ ${N2_COLOR}pull${N0_COLOR}  - copy container -> host: ccp jname=X pull /container/src /host/dst
+
+Copy is recursive ( cp -a ) and preserves permissions/ownership.
+
+${H3_COLOR}Examples${N0_COLOR}:
+
+  # cbsd ccp jname=c1 push /tmp/my.cnf /etc/mysql/my.cnf
+  # cbsd ccp jname=c1 pull /var/log/app.log /tmp/
+  # cbsd ccp jname=c1 push /srv/data /opt/data
+
+${H3_COLOR}See also${N0_COLOR}:
+
+  cbsd cexec --help
+  cbsd clogin --help
+
+"
+
+. ${subrdir}/nc.subr
+. ${strings}
+. ${CIX_DISTDIR}/cgroupctl/cgroup.subr
+
+cixinit
+
+[ -z "${jname}" ] && err 1 "ccp: please specify jname="
+
+# cixinit moves non key=value args into CIX_OTHER_ARGS
+set -- ${CIX_OTHER_ARGS}
+_mode="${1}"
+case "${_mode}" in
+	push|pull) shift ;;
+	*) err 1 "ccp: first argument must be 'push' or 'pull'" ;;
+esac
+
+[ -n "${1}" ] && [ -n "${2}" ] || err 1 "ccp: usage: cbsd ccp jname=<jname> push|pull <src> <dst>"
+
+cbsdsqlro_vars local "SELECT jid FROM jails WHERE jname='${jname}' AND emulator='cgroup' LIMIT 1" _jid
+[ -z "${_jid}" ] && err 1 "ccp: no such cgroup container: ${_jid}"
+[ "${_jid}" = "0" ] && err 1 "ccp: ${jname} is not running"
+
+CTXROOT="/proc/${_jid}/root"
+[ -d "${CTXROOT}/proc" ] || err 1 "ccp: cannot reach container rootfs (/proc/${_jid}/root)"
+
+case "${_mode}" in
+	push)
+		_src="${1}"
+		_dst="${2}"
+		case "${_dst}" in
+			/*) ;;
+			*) err 1 "ccp: container path must be absolute: ${_dst}" ;;
+		esac
+		_dst="${CTXROOT}${_dst}"
+		;;
+	pull)
+		_src="${1}"
+		case "${_src}" in
+			/*) ;;
+			*) err 1 "ccp: container path must be absolute: ${_src}" ;;
+		esac
+		_src="${CTXROOT}${_src}"
+		_dst="${2}"
+		;;
+esac
+
+if ! ${CP_CMD} -a "${_src}" "${_dst}"; then
+	err 1 "ccp: copy failed"
+fi
+echo "[+] copied ${1} -> ${2} (${_mode})"
+exit 0

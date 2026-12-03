@@ -1,0 +1,581 @@
+#!/usr/bin/env cbsd
+#v0.1
+CBSDMODULE="cgroup"
+CIXARG=""
+CIXOPTARG="jname inter quiet"
+MYDESC="Start cgroup container"
+ADDHELP="
+${H3_COLOR}Description${N0_COLOR}:
+
+Start a Linux cgroup container: create the container cgroup, apply EAV
+tunables to cgroupfs (pass-through, unknown keys are warned and kept),
+boot the rootfs init in pid/mount/uts/ipc namespaces.
+
+Networking is shared-IP (like a FreeBSD shared-IP jail): the container
+uses the host network stack - lo0 is the host loopback and is always
+shared. Addresses from jails.ip4_addr (set in ccreate) are added as
+aliases on the host interface (auto-detected via default route, or the
+'interface=' from ccreate) and mapped to the hostname in the rootfs
+/etc/hosts. Aliases are removed on cstop when no other running
+container uses them.
+
+${H3_COLOR}Options${N0_COLOR}:
+
+ ${N2_COLOR}jname=${N0_COLOR} - container name (required).
+ ${N2_COLOR}inter=${N0_COLOR} - set 1 to prevent any questions.
+
+A 'DHCP' entry in jails.ip4_addr is replaced by a free IPv4 from
+'nodeippool' (via cbsd dhcpd) at start, like jstart does for jails.
+
+Without arguments, an interactive picker of stopped containers is
+shown. Multiple container names and wildcards (e.g. 'test*') are
+accepted.
+
+${H3_COLOR}Examples${N0_COLOR}:
+
+  # cbsd cstart
+  # cbsd cstart c1
+  # cbsd cstart jname=c1
+
+${H3_COLOR}See also${N0_COLOR}:
+
+  cbsd cstop --help
+
+"
+
+. ${subrdir}/nc.subr
+. ${subrdir}/time.subr
+. ${strings}
+. ${CIX_DISTDIR}/cgroupctl/cgroup.subr
+. ${CIX_DISTDIR}/cgroupctl/share/cgroup-arg
+
+cixinit
+
+gettime st_time
+
+. ${subrdir}/tools.subr		# for select_jail_by_list
+. ${subrdir}/jlist_init.subr
+
+select_jail_by_list_status="Off"
+init_jlist_args -e cgroup
+
+# no jname=: pick from positional args (or interactive picker, done
+# inside init_jlist_args), validate each against the cgroup engine
+JLIST=
+if [ -z "${jname}" ]; then
+	jail_num=0
+	for i in ${TMP_JLIST}; do
+		exist=
+		cbsdsqlro_vars local "SELECT jname FROM jails WHERE jname='${i}' AND emulator='cgroup' LIMIT 1" exist
+		[ -n "${exist}" ] || continue
+		if [ -n "${JLIST}" ]; then
+			JLIST="${JLIST} ${i}"
+		else
+			JLIST="${i}"
+		fi
+		if [ ${jail_num} -eq 0 ]; then
+			jname="${i}"
+		else
+			# when > 1, jname unused below
+			unset jname
+		fi
+		jail_num=$(( jail_num + 1 ))
+	done
+
+	# multiple containers: sequential non-interactive start
+	if [ ${jail_num} -gt 1 ]; then
+		cbsdlogger NOTICE ${CIX_APP}: executing for multiple starting: ${JLIST}
+		for jname in ${JLIST}; do
+			/usr/local/bin/cbsd cstart inter=0 jname=${jname}
+		done
+		err 0 "${N1_COLOR}Multiple start: ${N2_COLOR}done${N0_COLOR}"
+	fi
+fi
+
+[ -z "${jname}" ] && err 1 "cstart: give me jname"
+
+cbsdsqlro_vars local "SELECT jid,path,exec_start,host_hostname,ip4_addr,interface FROM jails WHERE jname='${jname}' AND emulator='cgroup' LIMIT 1" _jid _rootfs _exec_start _hostname _ip4_addr _iface
+[ -z "${_rootfs}" ] && err 1 "cstart: no such cgroup container: ${jname}"
+[ "${_jid}" != "0" ] && err 1 "cstart: ${jname} already running (pid ${_jid})"
+
+# canonical layout: jails.path is a symlink into jail/<jname> ("dataset"
+# dir holding upper/work/merged/meta and control files); legacy
+# containers keep everything under jails-system/<jname>
+capture JDIR cgroup_jdir "${jname}"
+if [ "${_rootfs}" = "${workdir}/jails/${jname}" ] && [ -d "${JDIR}" ]; then
+	NEWLAYOUT=1
+	CONTROL="${JDIR}"
+else
+	NEWLAYOUT=0
+	CONTROL="${_rootfs}"
+fi
+
+# overlayfs mode: EAV 'base' points at the RO basejail dir; the RW
+# layer (upper) is merged over it at start
+cbsdsqlro_vars ${CGROUP_DB} "SELECT value FROM ${CGROUP_TABLE} WHERE jname='${jname}' AND key='base'" _base
+_basedir=
+UPPER=
+if [ -n "${_base}" ]; then
+	capture _basedir cgroup_base_path "${_base}" || err 1 "cstart: basejail not found: ${_base}"
+	if [ "${NEWLAYOUT}" = "1" ]; then
+		UPPER="${JDIR}/upper"
+	else
+		UPPER="${_rootfs}/upper"
+	fi
+	[ ! -d "${UPPER}" ] && mkdir -p "${UPPER}" "${UPPER%upper}work" "${UPPER%upper}merged"
+	else
+		if [ "${NEWLAYOUT}" = "1" ]; then
+			_rootfs="${JDIR}/rootfs"
+		else
+			[ ! -d "${_rootfs}/etc" ] && err 1 "cstart: no rootfs at ${_rootfs}"
+		fi
+		# classic mode: the rootfs must be a populated distro tree,
+		# not an empty mountpoint skeleton ( e.g. a container left
+		# half-created by an aborted ccreate )
+		[ ! -e "${_rootfs}/sbin/init" ] && [ ! -e "${_rootfs}/bin/sh" ] && \
+			err 1 "cstart: empty rootfs at ${_rootfs} (no /sbin/init) - destroy and re-create the container"
+	fi
+CFGDIR="${UPPER}"
+[ -z "${CFGDIR}" ] && CFGDIR="${_rootfs}"
+
+[ -f /sys/fs/cgroup/cgroup.controllers ] || err 1 "cstart: cgroup v2 not mounted at /sys/fs/cgroup"
+[ -w /sys/fs/cgroup ] || err 1 "cstart: /sys/fs/cgroup not writable (need root)"
+
+CGROOT="/sys/fs/cgroup"
+CGSLICE="${CGROOT}/cbsd.slice"
+capture CG cgroup_cg_path "${jname}"
+LOG="${CONTROL}/cgroup.log"
+
+# container init command: exec_start override or systemd
+if [ -n "${_exec_start}" ] && [ "${_exec_start}" != "0" ]; then
+	INITCMD="${_exec_start}"
+	INITWRAP=1
+else
+	[ ! -x "${_rootfs}/sbin/init" ] && [ ! -x "${_rootfs}/lib/systemd/systemd" ] && \
+	[ ! -x "${_basedir}/sbin/init" ] && [ ! -x "${_basedir}/lib/systemd/systemd" ] && \
+		err 1 "cstart: no init in ${_rootfs} (set exec_start?)"
+	INITCMD="/sbin/init"
+	INITWRAP=0
+fi
+# fix hostname default (note: sh precedence of || / && - use explicit ifs)
+if [ -z "${_hostname}" ] || [ "${_hostname}" = "0" ]; then
+	_hostname="${jname}"
+fi
+
+# machine-id once (container-visible: upper layer in overlay mode)
+if [ ! -s "${CFGDIR}/etc/machine-id" ]; then
+	mkdir -p "${CFGDIR}/etc"
+	dd if=/dev/urandom bs=16 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n' > "${CFGDIR}/etc/machine-id"
+fi
+
+# hostname: systemd resets the UTS namespace from /etc/hostname on boot.
+# Inherit host_hostname ( jname fallback ) only when the rootfs has no
+# /etc/hostname ( fresh base, debootstrap leaves the BUILD host's name
+# there ). An existing file is admin/image-owned and wins: the runtime
+# UTS name follows it instead of host_hostname.
+_hostname_file="${CFGDIR}/etc/hostname"
+if [ -s "${_hostname_file}" ]; then
+	_hostname=$( tr -d ' \t\n' < "${_hostname_file}" )
+else
+	mkdir -p "${CFGDIR}/etc"
+	echo "${_hostname}" > "${_hostname_file}" 2>/dev/null
+fi
+
+# check for DHCP in ip4_addr string and replace them by ip
+OIFS="${IFS}"
+IFS=","
+_tmp_ip4_addr=
+_mod=0
+
+for _tmp in ${_ip4_addr}; do
+	case ${_tmp} in
+		[Dd][Hh][Cc][Pp])
+			capture _tmp dhcpd
+			[ $? -eq 2 ] && err 1 "${W1_COLOR}${CIX_APP} error: ${N1_COLOR}no free IP address for DHCP in 'nodeippool', please check: ${N2_COLOR}cbsd dhcpd${N0_COLOR}"
+			cbsdlogger NOTICE ${CIX_APP}: set ip4_addr for ${jname} via DHCP: ${_tmp}
+			_mod=1
+			;;
+		*)
+			;;
+	esac
+
+	if [ -z "${_tmp_ip4_addr}" ]; then
+		_tmp_ip4_addr="${_tmp}"
+	else
+		_tmp_ip4_addr="${_tmp_ip4_addr},${_tmp}"
+	fi
+done
+
+IFS="${OIFS}"
+
+if [ ${_mod} -eq 1 ]; then
+	cbsdsqlrw local "UPDATE jails SET ip4_addr='${_tmp_ip4_addr}' WHERE jname='${jname}'"
+	_ip4_addr="${_tmp_ip4_addr}"
+fi
+
+# networking: shared-IP (aliases in the host netns, default) or
+# exclusive (own netns + veth + routed /32 via EAV net.mode=exclusive)
+capture _netmode cgroup_net_mode "${jname}"
+EXCL_ADDR=
+if [ -n "${_ip4_addr}" ] && [ "${_ip4_addr}" != "0" ]; then
+	_hosts_new=""
+	if [ "${_netmode}" = "exclusive" ]; then
+		# first element is the address, the rest are future port-slots
+		_excl_addr=${_ip4_addr%%,*}
+		cgroup_addr_valid "${_excl_addr}" || err 1 "cstart: invalid ip4_addr: ${_excl_addr}"
+		cbsdsqlro_vars ${CGROUP_DB} "SELECT value FROM ${CGROUP_TABLE} WHERE jname='${jname}' AND key='net.parent'" _iface
+		capture _iface cgroup_net_iface "${_iface}" "${_excl_addr}"
+		[ -z "${_iface}" ] && err 1 "cstart: no parent interface for exclusive net"
+		ip link show dev "${_iface}" > /dev/null 2>&1 || err 1 "cstart: no such interface: ${_iface}"
+		# forward packets between the LAN and the container netns
+		read _ipfw < /proc/sys/net/ipv4/ip_forward 2>/dev/null
+		[ "${_ipfw}" = "1" ] || {
+			echo 1 > /proc/sys/net/ipv4/ip_forward || err 1 "cstart: cannot enable net.ipv4.ip_forward"
+			echo "[*] enabled net.ipv4.ip_forward (was 0)"
+		}
+		EXCL_ADDR="${_excl_addr}"
+		_hosts_new="${EXCL_ADDR%%/*} ${_hostname}
+"
+	else
+		capture _iface cgroup_net_iface "${_iface}" "${_ip4_addr%%,*}"
+		[ -z "${_iface}" ] && err 1 "cstart: no network interface for ip4_addr (set interface= in ccreate)"
+		ip link show dev "${_iface}" > /dev/null 2>&1 || err 1 "cstart: no such interface: ${_iface}"
+		cbsdsqlrw local "UPDATE jails SET interface='${_iface}' WHERE jname='${jname}'"
+		capture _alist ${TR_CMD} ',' ' ' <<< "${_ip4_addr}"
+		for _a in ${_alist}; do
+			[ -n "${_a}" ] || continue
+			cgroup_addr_valid "${_a}" || { echo "[!] skip invalid ip4_addr: ${_a}"; continue; }
+			if ! cgroup_alias_add "${_iface}" "${_a}"; then
+				err 1 "cstart: cannot add alias ${_a} on ${_iface}"
+			fi
+			_hosts_new="${_hosts_new}${_a%%/*} ${_hostname}
+"
+		done
+	fi
+	# map hostname to the container address inside rootfs: replace the
+	# previous #cbsd-cgroup block (kept at end of file), keep user lines
+	if [ -n "${_hosts_new}" ]; then
+		_hosts="${CFGDIR}/etc/hosts"
+		[ -f "${_hosts}" ] || : > "${_hosts}"
+		${SED_CMD} '/^#cbsd-cgroup$/,$d' "${_hosts}" > "${_hosts}.cbsd" 2>/dev/null || : > "${_hosts}.cbsd"
+		{ echo "#cbsd-cgroup"; printf "%s" "${_hosts_new}"; } >> "${_hosts}.cbsd"
+		mv "${_hosts}.cbsd" "${_hosts}"
+	fi
+fi
+# exclusive netns: container needs its own resolver (no host netns sharing)
+# container needs a resolver (own resolv.conf unless the RW layer has one)
+if [ ! -s "${CFGDIR}/etc/resolv.conf" ]; then
+	cp /etc/resolv.conf "${CFGDIR}/etc/resolv.conf" 2>/dev/null || : > "${CFGDIR}/etc/resolv.conf"
+fi
+
+# enable controllers for our slice at the root
+for _ctl in cpu memory pids io cpuset; do
+	[ -f "${CGROOT}/cgroup.controllers" ] || break
+	capture _subctl cat "${CGROOT}/cgroup.subtree_control" 2>/dev/null
+	case " ${_subctl} " in
+		*"+${_ctl} "*) ;;
+		*)
+			echo "+${_ctl}" > "${CGROOT}/cgroup.subtree_control" 2>/dev/null || true
+			;;
+	esac
+done
+mkdir -p "${CGSLICE}"
+mkdir -p "${CG}"
+
+# defensive: kill stray processes from a previous crashed run (e.g. an
+# unshare that outlived its jails row) before booting a fresh instance
+capture _strays cat "${CG}/cgroup.procs" 2>/dev/null
+for _sp in ${_strays}; do
+	[ -n "${_sp}" ] && kill -9 "${_sp}" 2>/dev/null
+done
+sleep 0.2
+
+# enable controllers for containers: files like memory.max exist in
+# c1.scope only when enabled in the parent (cbsd.slice)
+for _ctl in cpu memory pids io cpuset; do
+	capture _subctl cat "${CGSLICE}/cgroup.subtree_control" 2>/dev/null
+	case " ${_subctl} " in
+		*"+${_ctl} "*) ;;
+		*)
+			echo "+${_ctl}" > "${CGSLICE}/cgroup.subtree_control" 2>/dev/null || true
+			;;
+	esac
+done
+
+# dump env tunables for the namespace bootstrap (KEY=VALUE per line).
+# Sources in jail_env order: EAV env= ( lowest, cset env= compat ),
+# then jails-system/<jname>/environment, then environment.local
+# ( highest, the .local override convention ). Kernel mount values are
+# re-quoted so the sh source below is safe for values with spaces.
+: > "${CONTROL}/.cbenv"
+cbsdsqlro ${CGROUP_DB} "SELECT value FROM ${CGROUP_TABLE} WHERE jname='${jname}' AND key='env'" | while IFS='|' read _envval; do
+	[ -z "${_envval}" ] && continue
+	for _pair in ${_envval}; do
+		echo "${_pair}" >> "${CONTROL}/.cbenv"
+	done
+done
+for _envfile in "${workdir}/jails-system/${jname}/environment" "${workdir}/jails-system/${jname}/environment.local"; do
+	[ -r "${_envfile}" ] || continue
+	while IFS= read -r _line; do
+		case "${_line}" in
+			""|\#*) continue ;;
+		esac
+		[ "${_line%%=*}" = "${_line}" ] && continue
+		_key=${_line%%=*}
+		_val=${_line#*=}
+		case "${_val}" in
+			\"*\") _val=${_val#\"}; _val=${_val%\"} ;;
+			\'*) _val=${_val#\'}; _val=${_val%\'} ;;
+		esac
+		echo "${_key}=\"${_val}\"" >> "${CONTROL}/.cbenv"
+	done < "${_envfile}"
+done
+
+# pre-create mount points expected by the bootstrap (upper layer in
+# overlay mode: base has them already, but merged needs the dirs)
+mkdir -p "${CFGDIR}/proc" "${CFGDIR}/sys" "${CFGDIR}/dev" "${CFGDIR}/run" "${CFGDIR}/tmp"
+
+# container env (KEY=VALUE per line) exported for the unshare child;
+# host locale must not leak in (images rarely ship en_US.UTF-8 and
+# locale-sensitive binaries bail out), C.UTF-8 is the safe default
+unset LANG LANGUAGE LC_ALL LC_CTYPE LC_COLLATE LC_NUMERIC LC_TIME LC_MESSAGES
+LANG=C.UTF-8
+# host graphics session must not leak in: the container shares the host
+# netns, so X clients would reach the host X server via the abstract
+# socket and fail on the missing xauth cookie
+unset DISPLAY XAUTHORITY WAYLAND_DISPLAY XDG_RUNTIME_DIR
+if [ -s "${CONTROL}/.cbenv" ]; then
+	set -a
+	. "${CONTROL}/.cbenv"
+	set +a
+fi
+
+: > "${LOG}"
+# container-side veth name is deterministic; stale ready-flag from a
+# crashed run must not fake readiness
+capture _vethpair cgroup_net_veth "${jname}"
+CBVETH=${_vethpair%% *}
+CBCEVETH=${_vethpair##* }
+rm -f "${CONTROL}/.cbnetready"
+
+case "${EXCL_ADDR}" in
+	""|*/*) ;;
+	*) EXCL_ADDR="${EXCL_ADDR}/32" ;;
+esac
+
+UNSHAREARGS="--mount --pid --fork --uts --ipc"
+[ "${_netmode}" = "exclusive" ] && UNSHAREARGS="${UNSHAREARGS} --net"
+
+echo "[+] starting ${jname} (rootfs: ${_rootfs}, net: ${_netmode})"
+
+# overlay is mounted on the HOST side: the merged view ( the full
+# base+upper union ) stays reachable from the host under merged/
+# ( and the jails/<jname> symlink ) so regular host tools - cp, mv,
+# rsync, mc - work on the container filesystem transparently, like the
+# FreeBSD nullfs view. The container namespace clones this mount and
+# pivot_roots into the very same overlay instance.
+MERGED=
+if [ -n "${_basedir}" ]; then
+	MERGED="${UPPER%upper}merged"
+	grep -qs " ${MERGED} overlay" /proc/mounts && umount -l "${MERGED}" 2>/dev/null
+	mount -t overlay -o "lowerdir=${_basedir},upperdir=${UPPER},workdir=${UPPER%upper}work" \
+		overlay "${MERGED}" || err 1 "cstart: overlay mount failed"
+fi
+
+# generate the namespace bootstrap (executed by host /bin/sh BEFORE
+# pivot_root, then the pivot makes the mount namespace root the
+# container rootfs - nsenter -m of any util-linux then lands inside)
+cat > "${CONTROL}/.cbootstrap.sh" << 'BOOTSTRAP'
+#!/bin/sh
+# generated by cbsd cstart, do not edit
+J="$CB_J"          # control dir (upper/work/merged, flags, log)
+CG="$CB_CG"
+# attach ourselves to the container cgroup before any fork: the host
+# side only moves the unshare wrapper, and the --fork child races it
+echo "$$" > "${CG}/cgroup.procs" 2>/dev/null || true
+mount --make-rprivate /
+# container root: overlayfs (RO base + RW layer) or plain bind of the
+# full rootfs (classic mode)
+if [ -n "$CB_BASE" ]; then
+	mkdir -p "$J/upper" "$J/work" "$J/merged"
+	# the overlay is pre-mounted on the host side ( live merged view
+	# for host tools ); mount in this namespace only as a fallback
+	grep -qs " $J/merged overlay" /proc/mounts || \
+		mount -t overlay -o "lowerdir=$CB_BASE,upperdir=$J/upper,workdir=$J/work" \
+		overlay "$J/merged" || {
+		echo "cbootstrap: overlay mount failed"
+		exit 1
+	}
+	M="$J/merged"
+else
+	ROOT="$CB_ROOT"
+	mount --bind "$ROOT" "$ROOT" || {
+		echo "cbootstrap: bind rootfs onto itself failed"
+		exit 1
+	}
+	M="$ROOT"
+fi
+mount --bind /sys "$M/sys" 2>/dev/null
+# /sys read-only (LXC sys:mixed style): container systemd must not
+# re-mount the host cgroup hierarchy; the container cgroup is bound
+# read-write AFTER the RO remount as a submount (allowed, own flags)
+mount -o remount,bind,ro "$M/sys" 2>/dev/null
+mount --bind "$CG" "$M/sys/fs/cgroup" 2>/dev/null
+mount -t tmpfs tmpfs "$M/dev" -o mode=755
+	# NB: rm -f first: mknod fails silently ( EEXIST ) on nodes left
+	# over from older engine versions, and from=host / basejails may
+	# carry stale ones with wrong minors.
+	rm -f "$M/dev/null" "$M/dev/zero" "$M/dev/full" "$M/dev/random" \
+		"$M/dev/urandom"
+	mknod -m 666 "$M/dev/null"    c 1 3 2>/dev/null
+	mknod -m 666 "$M/dev/zero"    c 1 5 2>/dev/null
+	mknod -m 666 "$M/dev/full"    c 1 7 2>/dev/null
+	mknod -m 666 "$M/dev/random"  c 1 8 2>/dev/null
+	mknod -m 666 "$M/dev/urandom" c 1 9 2>/dev/null
+	# /dev/tty: ssh/sudo read their prompts through it ( controlling
+	# terminal ); console and the proc/self/fd family round it out.
+	# This is the runc/LXC autodev default set: null zero full random
+	# urandom tty console ptmx pts shm fd stdin stdout stderr core;
+	# mqueue is mounted for the private IPC namespace. Node exposure
+	# beyond this set ( fuse, net/tun, rtc, kmsg ) is a per-container
+	# policy decision, not a default.
+	# NB: deliberately NO /dev/console ( 5:1 ): for a process without
+	# its own VT it resolves to the HOST system console = the active
+	# VT, so a container systemd would attach its console-getty to the
+	# host's foreground terminal and hijack the graphical session.
+	# Console output goes to the journal instead ( cgroup.log via
+	# stdout ). /dev/tty ( 5:0 ) is safe: it resolves through the
+	# process session, which for interactive clogin sessions is the
+	# caller's own terminal.
+	mknod -m 666 "$M/dev/tty"     c 5 0 2>/dev/null
+	ln -sf /proc/self/fd "$M/dev/fd"
+	ln -sf fd/0 "$M/dev/stdin"
+	ln -sf fd/1 "$M/dev/stdout"
+	ln -sf fd/2 "$M/dev/stderr"
+	ln -sf /proc/sys/kernel/core_pattern "$M/dev/core"
+	mkdir -p "$M/dev/pts" "$M/dev/shm" "$M/dev/mqueue"
+	mount -t mqueue mqueue "$M/dev/mqueue" 2>/dev/null
+mount -t devpts devpts "$M/dev/pts" -o gid=5,mode=620,ptmxmode=000
+ln -sf pts/ptmx "$M/dev/ptmx" 2>/dev/null
+mount -t tmpfs tmpfs "$M/dev/shm" -o mode=1777,nodev,nosuid
+mount -t tmpfs tmpfs "$M/run" -o mode=755,nodev,nosuid
+mkdir -p "$M/run/systemd" "$M/run/lock"
+mount -t tmpfs tmpfs "$M/run/systemd" -o mode=755,nodev,nosuid
+mount -t tmpfs tmpfs "$M/run/lock" -o mode=1777,nodev,nosuid,noexec
+mount -t tmpfs tmpfs "$M/tmp" -o mode=1777,nodev,nosuid
+# /proc mounted BEFORE pivot_root stays visible at /proc after it
+mount -t proc proc "$M/proc"
+# exclusive netns: bring up own loopback, wait for host-side veth wiring
+# (.cbnetready flag), then configure eth0 with the routed /32
+if [ "$CB_NETMODE" = "exclusive" ]; then
+	ip link set lo up
+	n=0
+	while [ ! -f "$J/.cbnetready" ] && [ "$n" -lt 50 ]; do
+		sleep 0.1
+		n=$(( n + 1 ))
+	done
+	ip link set "$CB_VETH" name eth0
+	ip addr add "$CB_CBIP" dev eth0
+	ip link set eth0 up
+	ip route add default via 169.254.1.1 dev eth0 onlink
+	rm -f "$J/.cbnetready"
+fi
+hostname "$CB_HOSTNAME" 2>/dev/null
+export container=cgroup
+# pivot_root: make the mount namespace root the container rootfs
+# (chroot would leave the ns root at the host /, breaking nsenter -m)
+cd "$M"
+mkdir -p old_root
+pivot_root . old_root || {
+	echo "cbootstrap: pivot_root failed"
+	exit 1
+}
+umount -l /old_root 2>/dev/null
+if [ "$CB_INITWRAP" = "1" ]; then
+	# NB: plain `sh -c "$CB_INITCMD"` is NOT enough here: dash forks
+	# even for a simple `sh -c 'cmd'` when the shell has a controlling
+	# terminal, and cstart runs under sudo which allocates a pty
+	# ( use_pty, on by default ). The init then lands as a CHILD of
+	# the pidns PID1 instead of PID1 itself and systemd refuses to
+	# run: "Explicit --user argument required to run as user manager."
+	# ( older releases, via the sysvinit-compat telinit path:
+	# "init: required argument missing." ). The exec builtin always
+	# replaces the process: parse INITCMD as shell code ( same
+	# semantics as sh -c ), then exec it directly.
+	eval "exec $CB_INITCMD"
+else
+	exec "$CB_INITCMD"
+fi
+BOOTSTRAP
+
+CB_J="${CONTROL}" CB_ROOT="${_rootfs}" CB_CG="${CG}" CB_HOSTNAME="${_hostname}" CB_INITCMD="${INITCMD}" CB_INITWRAP="${INITWRAP}" \
+	CB_NETMODE="${_netmode}" CB_VETH="${CBCEVETH}" CB_CBIP="${EXCL_ADDR}" CB_BASE="${_basedir}" \
+	unshare ${UNSHAREARGS} -- \
+	env CB_J="${CONTROL}" CB_ROOT="${_rootfs}" CB_CG="${CG}" \
+	CB_HOSTNAME="${_hostname}" CB_INITCMD="${INITCMD}" CB_INITWRAP="${INITWRAP}" \
+	CB_NETMODE="${_netmode}" CB_VETH="${CBCEVETH}" CB_CBIP="${EXCL_ADDR}" CB_BASE="${_basedir}" \
+	sh "${CONTROL}/.cbootstrap.sh" >> "${LOG}" 2>&1 &
+
+_bgpid=$!
+# the unshare wrapper and all its children inherit the container cgroup
+echo "${_bgpid}" > "${CG}/cgroup.procs" 2>/dev/null || err 1 "cstart: cannot attach pid ${_bgpid} to ${CG}"
+
+# exclusive: create the host-side veth end in the container netns,
+# add the /32 route and proxy_arp, then unblock the bootstrap
+if [ "${_netmode}" = "exclusive" ]; then
+	capture _cename cgroup_net_exclusive_up "${jname}" "${EXCL_ADDR}" "${_iface}" "${_bgpid}" || \
+		err 1 "cstart: cannot wire exclusive network (see ip link / dmesg)"
+	: > "${CONTROL}/.cbnetready"
+fi
+
+# apply EAV tunables (pass-through: unknown keys are stored but only
+# written when a matching cgroupfs file exists)
+cbsdsqlro ${CGROUP_DB} "SELECT key,value FROM ${CGROUP_TABLE} WHERE jname='${jname}' AND key!='env'" | while IFS='|' read _key _val; do
+	[ -z "${_key}" ] && continue
+	# engine keys, not cgroupfs files (net.mode, net.parent, base,
+	# exec_start, ...)
+	case "${_key}" in net.*|base|exec_start) continue ;; esac
+	if [ -f "${CG}/${_key}" ]; then
+		capture _fsval carg_bytes "${_val}"
+		printf "%s" "${_fsval}" > "${CG}/${_key}" 2>/dev/null || echo "[!] apply failed: ${_key}=${_fsval}" >> "${LOG}"
+	else
+		echo "[!] unknown tunable (kept in EAV, not applied): ${_key}=${_val}" >> "${LOG}"
+	fi
+done
+# wait for the init: systemd (container mode) legitimately moves pid1
+# into test.scope/user.slice/.../init.scope, so scan the whole subtree
+# and pick the pid living in the container's OWN pid namespace (the
+# unshare wrapper stays in the host one)
+_n=0
+_pid=
+capture _hostpidns readlink /proc/self/ns/pid
+while [ ${_n} -lt 20 ]; do
+	capture _procs ${FIND_CMD} "${CG}" -name cgroup.procs -exec cat {} \; 2>/dev/null
+for _p in ${_procs}; do
+		[ "${_p}" = "${_bgpid}" ] && continue
+		capture _ns readlink /proc/${_p}/ns/pid 2>/dev/null
+		[ "${_ns}" = "${_hostpidns}" ] && continue
+		_pid="${_p}"
+		break
+	done
+	[ -n "${_pid}" ] && break
+	sleep 0.5
+	_n=$(( _n + 1 ))
+done
+if [ -z "${_pid}" ]; then
+	echo "[!] ${jname} did not start, see ${LOG}"
+	cbsdsqlrw local "UPDATE jails SET status=0,jid=0 WHERE jname='${jname}'"
+	exit 1
+fi
+
+cbsdsqlrw local "UPDATE jails SET jid='${_pid}',status=1,state_time=datetime('now','localtime') WHERE jname='${jname}'"
+echo "[+] ${jname} started, init pid ${_pid}, log: ${LOG}"
+
+gettime end_time
+diff_time=$(( end_time - st_time ))
+capture diff_time displaytime ${diff_time}
+
+[ ${quiet:-0} -ne 1 ] && ${ECHO} "${N1_COLOR}${CIX_APP} done ${N2_COLOR}in ${diff_time}${N0_COLOR}"
+cbsdlogger NOTICE ${CIX_APP}: container ${jname} started in ${diff_time}
+
+exit 0

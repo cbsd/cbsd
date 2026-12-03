@@ -1,0 +1,442 @@
+# CGROUP-related TUI function
+
+if [ ! "$_CBSD_SETTINGS_TUI_CGROUP_SUBR" ]; then
+_CBSD_SETTINGS_TUI_CGROUP_SUBR=1
+. ${dialog}
+###
+
+cg_profile_msg="Profiles for ccreate. Profile defines distribution and defaults, e.g: Debian trixie"
+cg_ver_msg="Distribution suite/release, e.g: trixie, trixie, bullseye, noble"
+cg_base_msg="RO basejail for overlayfs mode: container rootfs = RO base + RW layer. auto - resolve from ver ( build via debootstrap when missing )"
+ip4_addr_msg="Container IPv4 and/or IPv6 address ( shared-IP alias on host interface )"
+ip4_addr_desc="Current CBSD IPv4 pool: ${nodeippool}\n\
+ Use IP/PREFIX form, comma-separated for aliases ( shared-IP: alias on the host interface ).\n\
+ 0 to disable IP creating by CBSD\n\
+ DHCP for determine free IPv4 automatically via cbsd dhcpd\n"
+cg_interface_msg="Host interface for ip4_addr aliases. auto - detect via default route, 0 - disable, manual - enter by hand"
+cg_tunables_msg="cgroup v2 tunables ( EAV store, applied to cgroupfs at cstart )"
+
+# summary of non-default tunables for the cgroup_options menu row
+cg_summary()
+{
+	local _key= _val= _short=
+
+	for _key in ${CGARG}; do
+		capture _val cgtune_val "${_key}"
+		[ -z "${_val}" ] && continue
+		capture _short substr --pos=1 --len=18 --str="${_key}=${_val}"
+		[ -z "${_short}" ] && _short="${_key}"
+		break
+	done
+
+	echo "${_short:-defaults}"
+}
+
+# map cgroup tunable key ( may contain dots, e.g: net.mode ) to
+# shell-safe variable name: cg_<key with dots replaced by _>
+cgtune_var()
+{
+	local _v=
+	capture _v ${TR_CMD} '.' '_' <<< "$1"
+	echo "cg_${_v}"
+}
+
+# current tunable value from cg_* variable ( empty - engine default )
+cgtune_val()
+{
+	local _var= _val=
+	capture _var cgtune_var "$1"
+	eval _val="\$${_var}"
+	echo "${_val}"
+}
+
+# cgroup form for $jname: freejname suggestion + duplicate check
+# against jails table ( emulator='cgroup' )
+get_construct_cjname()
+{
+	local _ok=0 _message= _input= _retval= _oldjname= _cnt=
+	[ -z "${freejname_script}" ] && freejname_script="freejname"
+
+	_oldjname="${jname}"
+
+	f_dialog_title " jname($default_jailname) "
+
+	if [ -n "${jname}" ]; then
+		freejname="${jname}"
+	else
+		capture freejname ${freejname_script} default_jailname=${default_jailname}
+	fi
+
+	while [ ${_ok} -ne 1 ]; do
+		f_dialog_input _input "${jname_msg}" "${freejname}" \
+			"${_message}" || return $?
+		validate_jname "${_input}"
+		_retval=$?
+		case "${_retval}" in
+			0)
+				cbsdsqlro_vars local "SELECT COUNT(jname) FROM jails WHERE jname='${_input}' AND emulator='cgroup'" _cnt
+				if [ "${_cnt}" != "0" ]; then
+					_message="ERROR: container ${_input} already exist"
+				else
+					_ok=1
+				fi
+				;;
+			*)
+				_message="ERROR ${_retval}: bad name. Choose other one"
+				;;
+		esac
+	done
+
+	[ -n "${_input}" ] && jname="${_input}"
+	# reload dynamic variables depended from jname
+	if [ "${_oldjname}" != "${jname}" ] && [ -n "${jname}" ]; then
+		host_hostname="${jname}.${default_domain}"
+	fi
+}
+
+# cgroup form for $interface: host NIC list via ip(8)
+get_construct_cinterface()
+{
+	local _line= _num=1 _mynic= _mystate= _retval= defaultitem=
+	local _nicsfile="${ftmpdir}/nics.$$"
+
+	local title=" interface "
+	local prompt="${cg_interface_msg}"
+	hline=
+
+	local menu_list="
+		'auto'		'auto'		'Recommended: determine host interface for IP aliases via route table'
+		'manual'	'manual'	'Enter interface by hand'
+		'disable'	'disable'	'Do not create/remove IP automatically'
+		'-'		'-'		''
+	" # END-QUOTE
+
+	defaultitem="${interface}"
+	case "${interface}" in
+		0) defaultitem="disable" ;;
+		"") defaultitem="auto" ;;
+	esac
+
+	ip -o link show > "${_nicsfile}" 2>/dev/null
+	while IFS= read -r _line; do
+		_mynic=${_line#*: }
+		_mynic=${_mynic%%:*}
+		case "${_mynic}" in
+			lo|"") continue ;;
+		esac
+		_mystate=
+		case "${_line}" in
+			*" state UP "*) _mystate="UP" ;;
+			*" state DOWN "*) _mystate="DOWN" ;;
+			*" state UNKNOWN "*) _mystate="UNKNOWN" ;;
+		esac
+		[ -z "${_mystate}" ] && _mystate="-"
+		menu_list="${menu_list} '${_mynic}'	'${_mynic} (${_mystate} )'	'Host interface'"
+	done < "${_nicsfile}"
+	${RM_CMD} -f "${_nicsfile}"
+
+	cbsd_menubox
+	_retval=$?
+
+	case ${_retval} in
+		${DIALOG_OK})
+			case "${mtag}" in
+				"-")
+					;;
+				disable)
+					interface="0"
+					;;
+				manual)
+					title=" interface "
+					prompt="Enter interface"
+					cbsd_inputbox_simple && interface="${mtag}"
+					;;
+				*)
+					[ -n "${mtag}" ] && interface="${mtag}"
+					;;
+			esac
+			;;
+		*)
+			;;
+	esac
+
+	return ${_retval}
+}
+
+# cgroup form for $ver
+get_construct_ver()
+{
+	title=" ver "
+	prompt="${cg_ver_msg}"
+	defaultitem="${ver}"
+
+	cbsd_inputbox_simple && ver="${mtag}"
+}
+
+# cgroup form for $base: existing basejails + auto
+get_construct_base()
+{
+	local _dlist= _f= _retval= defaultitem=
+
+	local title=" base "
+	local prompt="${cg_base_msg}"
+	hline=
+
+	local menu_list="
+		'auto'	'auto'	'Resolve basejail automatically from ver ( build via debootstrap once when missing )'
+		'-'	'-'	''
+	" # END-QUOTE
+
+	defaultitem="${base}"
+	[ -z "${defaultitem}" ] && defaultitem="auto"
+
+	capture _dlist cix_read_dir "${workdir}/basejail"
+	for _f in ${_dlist}; do
+		case "${_f}" in
+			base_*) menu_list="${menu_list} '${_f}' '${_f}' 'Existing basejail ( overlayfs lowerdir )'" ;;
+		esac
+	done
+
+	cbsd_menubox
+	_retval=$?
+
+	case ${_retval} in
+		${DIALOG_OK})
+			case "${mtag}" in
+				"-")
+					;;
+				auto)
+					unset base
+					;;
+				*)
+					[ -n "${mtag}" ] && base="${mtag}"
+					;;
+			esac
+			;;
+		*)
+			;;
+	esac
+
+	return ${_retval}
+}
+
+# cgroup form for single tunable $1 ( key from CGARG )
+get_construct_cg_tunable()
+{
+	# NB: isolate defaultitem/title/prompt/menu_list from the caller
+	# ( dynamic scope: caller locals are visible here, and
+	# cbsd_inputbox_simple uses ${defaultitem} as prefill )
+	local _key="$1" _val= _desc= _type= _ok=0 _retval= _var=
+	local defaultitem= title= prompt= menu_list=
+
+	if [ "${_key}" = "net.mode" ]; then
+		capture _val cgtune_val "net.mode"
+		local title=" net.mode "
+		local prompt="Network mode: shared ( host netns, IP aliases ) or exclusive ( own netns + veth, routed /32 )"
+		local menu_list="
+			'shared'	'shared'	'Container shares the host network stack, IPs are aliases on a host interface'
+			'exclusive'	'exclusive'	'Container has own netns, wired via veth pair with /32 route ( no NAT )'
+		" # END-QUOTE
+		defaultitem="${_val:-shared}"
+
+		cbsd_menubox
+		_retval=$?
+		case ${_retval} in
+			${DIALOG_OK})
+				if [ -n "${mtag}" ]; then
+					capture _var cgtune_var "net.mode"
+					eval "${_var}=\"${mtag}\""
+				fi
+				;;
+		esac
+		return ${_retval}
+	fi
+
+	capture _desc carg_desc "${_key}"
+	[ -z "${_desc}" ] && _desc="Enter value"
+	capture _val cgtune_val "${_key}"
+
+	f_dialog_title " ${_key} "
+	prompt="${_desc}"
+	defaultitem="${_val}"
+
+	while [ ${_ok} -ne 1 ]; do
+		mtag=
+		cbsd_inputbox_simple && _val="${mtag}" || return 0
+		defaultitem="${_val}"
+		if [ -z "${_val}" ]; then
+			# empty - reset to engine default ( carg_default )
+			capture _val carg_default "${_key}"
+			_ok=1
+			break
+		fi
+		_ok=1
+		capture _type carg_type "${_key}"
+		case "${_type}" in
+			size|number)
+				if ! echo "${_val}" | ${GREP_CMD} -Eq '^max$|^[0-9]+[kKmMgGtT]?$'; then
+					local msg_ok="Invalid value"
+					f_dialog_msgbox "${_key}: value must be a number or size ( e.g. 512m, 2g, max ), got: ${_val}" "Error"
+					_ok=0
+				fi
+				;;
+			cpulist)
+				if ! echo "${_val}" | ${GREP_CMD} -Eq '^([0-9]+(-[0-9]+)?)(,[0-9]+(-[0-9]+)?)*$'; then
+					local msg_ok="Invalid value"
+					f_dialog_msgbox "${_key}: value must be a cpulist ( e.g. 0-3 or 0,2 ), got: ${_val}" "Error"
+					_ok=0
+				fi
+				;;
+			cpumax)
+				if ! echo "${_val}" | ${GREP_CMD} -Eq '^max$|^[0-9]+ [0-9]+$'; then
+					local msg_ok="Invalid value"
+					f_dialog_msgbox "${_key}: value must be: max, or QUOTA PERIOD ( e.g. 200000 100000 = 2 cpus ), got: ${_val}" "Error"
+					_ok=0
+				fi
+				;;
+		esac
+	done
+
+	capture _var cgtune_var "${_key}"
+	eval "${_var}=\"${_val}\""
+
+	return 0
+}
+
+# submenu for cgroup tunables ( keys from CGARG )
+get_construct_cg_tunables()
+{
+	local mychoice index _key= _val= _desc= item_num=0
+	local old_defaultitem="${mtag}"
+	local retval=
+
+	while [ 1 ]; do
+		local title=" cgroup tunables "
+		local prompt="${cg_tunables_msg}"
+		local menu_list=
+		local defaultitem=
+
+		# restore selector position on the last chosen item
+		f_dialog_default_fetch defaultitem
+
+		for _key in ${CGARG}; do
+			capture _val cgtune_val "${_key}"
+			[ -z "${_val}" ] && _val="default"
+			capture _desc carg_desc "${_key}"
+			[ -z "${_desc}" ] && _desc="tunable"
+			menu_list="${menu_list} '${_key}' '${_val}' '${_desc}'"
+		done
+
+		menu_list="${menu_list} 'Save'	'Save changes and quit'	'Save!'"
+
+		cbsd_menubox
+		retval=$?
+
+		f_dialog_data_sanitize menu_choice
+		f_dialog_menutag_store "${menu_choice}"
+		f_dialog_default_store "${menu_choice}"
+		[ -n "${CBSD_CGTUI_DEBUG}" ] && { eval echo "DBG after store DEFAULTITEM=[\${DEFAULTITEM_$$}]" >> /tmp/cgtui.dbg; echo "DBG store menu_choice=[${menu_choice}] retval=${retval}" >> /tmp/cgtui.dbg; }
+
+		[ ${retval} -ne ${DIALOG_OK} ] && break
+
+		index=${mtag%% *}
+		mychoice=${mtag##* }
+
+		case "${mychoice}" in
+			"Save")
+				break
+				;;
+			*)
+				get_construct_cg_tunable "${mychoice}"
+				;;
+		esac
+	done
+
+	f_dialog_default_store "${old_defaultitem}"
+
+	return 0
+}
+
+# generic form for $profile ( cgroup engine )
+# if $1 not empty, just load $1 profile without dialogizing
+get_construct_cprofile()
+{
+	local _input= _retval= _res= _i= _myfile= _t=
+	local _search_profile="cgroup-linux-" jail_profile=
+	local _mypath= _old_profile="${profile}"
+	local menu_list= _menu_list_cache=
+
+	local defaultitem="${profile}"
+	local title=" profile "
+	local prompt="${cg_profile_msg}"
+
+	# use menu item cache
+	if [ -r ${tmpdir}/get_construct_cprofile.menu ]; then
+		. ${tmpdir}/get_construct_cprofile.menu
+	else
+		f_dialog_info "scan and build menu entry..."
+		_menu_list_cache=
+	fi
+
+	if [ -z "${_menu_list_cache}" ]; then
+		# default must be first due to last dir with user settings must overwrite
+		capture _res ${ENV_CMD} NOCOLOR=1 show_profile_list show_jail=1 search_profile=${_search_profile} display=path header=0
+		for _i in ${_res}; do
+			unset jail_profile
+			eval $( ${GREP_CMD} ^jail_profile= ${_i} )
+			eval $( ${GREP_CMD} ^long_description= ${_i} )
+			_strip_workdir_prefix "${_i}" "${workdir}"
+			_mypath="${_stripped_path}"
+			menu_list="${menu_list} '${jail_profile}' '${_mypath}' '${long_description}'"
+		done
+	else
+		menu_list="${_menu_list_cache}"
+	fi
+
+	[ -z "${menu_list}" ] && unset jail_profile && return 0
+
+	# store menu item cache
+	updateconf ${tmpdir}/get_construct_cprofile.menu _menu_list_cache="${menu_list}"
+
+	if [ -z "${1}" ]; then
+		cbsd_menubox
+		case "${retval}" in
+			${DIALOG_OK})
+				# unset old variables
+				for _i in jname host_hostname ver ip4_addr interface base astart runasap default_jailname default_domain freejname_script; do
+					unset ${_i}
+				done
+				for _i in ${CGARG}; do
+					capture _t cgtune_var "${_i}"
+					unset ${_t}
+				done
+				readconf ${zero_profile}
+				if [ -n "${mtag}" ]; then
+					profile="${mtag}"
+				else
+					profile="${_old_profile}"
+				fi
+				;;
+			*)
+				;;
+		esac
+	else
+		profile="${1}"
+	fi
+
+	if [ -r ${etcdir}/cgroup-linux-${profile}.conf ]; then
+		_myfile="${etcdir}/cgroup-linux-${profile}.conf"
+	elif [ -r ${etcdir}/defaults/cgroup-linux-${profile}.conf ]; then
+		_myfile="${etcdir}/defaults/cgroup-linux-${profile}.conf"
+	fi
+
+	if [ -f "${_myfile}" ]; then
+		. ${_myfile}
+		global_profile_file="${_myfile}"
+	fi
+
+	return ${retval}
+}
+
+###
+fi

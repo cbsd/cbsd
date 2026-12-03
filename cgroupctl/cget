@@ -1,0 +1,91 @@
+#!/usr/bin/env cbsd
+#v0.2
+CBSDMODULE="cgroup"
+CIXARG="jname"
+CIXOPTARG="jname mode"
+MYDESC="Get cgroup container parameters"
+ADDHELP="
+${H3_COLOR}Description${N0_COLOR}:
+
+Print parameters of a cgroup container. Two namespaces of keys are
+supported: jails-table columns ( astart, b_order, host_hostname,
+ip4_addr, interface, exec_start, ver, arch, status, jid, protected,
+hidden ) and EAV tunables ( cgroup_settings ). If no keys are
+specified, all EAV tunables are displayed.
+
+${H3_COLOR}Options${N0_COLOR}:
+
+ ${N2_COLOR}jname=${N0_COLOR} - container name (required).
+ ${N2_COLOR}mode=${N0_COLOR}  - when set to 'quiet' - return value only.
+ ${N2_COLOR}<keys>${N0_COLOR}   - return value for <keys>.
+
+${H3_COLOR}Examples${N0_COLOR}:
+
+  # cbsd cget jname=c1 astart
+  # cbsd cget jname=c1 mode=quiet astart exec_start
+  # cbsd cget jname=c1 memory.max
+
+"
+
+. ${subrdir}/nc.subr
+. ${strings}
+. ${CIX_DISTDIR}/cgroupctl/cgroup.subr
+
+cixinit
+
+[ -z "${jname}" ] && err 1 "cget: please specify jname="
+
+cbsdsqlro_vars local "SELECT COUNT(jname) FROM jails WHERE jname='${jname}' AND emulator='cgroup'" _cnt
+[ "${_cnt}" = "0" ] && err 1 "cget: no such cgroup container: ${jname}"
+
+# readable jails-table columns ( the rest comes from the EAV store )
+LOCALCOLS="astart b_order host_hostname ip4_addr interface exec_start ver arch status jid protected hidden"
+
+cget_one()
+{
+	local _key="${1}"
+	local _val=
+
+	case " ${LOCALCOLS} " in
+		*" ${_key} "*)
+			cbsdsqlro_vars local "SELECT ${_key} FROM jails WHERE jname='${jname}' AND emulator='cgroup' LIMIT 1" _val
+			[ "${_val}" = "(null)" -o -z "${_val}" ] && _val=0
+			;;
+		*)
+			if ! echo "${_key}" | ${GREP_CMD} -Eq '^[a-zA-Z0-9_.-]+$'; then
+				err 1 "cget: invalid key: ${_key}"
+			fi
+			cbsdsqlro_vars ${CGROUP_DB} "SELECT value FROM ${CGROUP_TABLE} WHERE jname='${jname}' AND key='${_key}' LIMIT 1" _val
+			[ "${_val}" = "(null)" -o -z "${_val}" ] && _val=0
+			;;
+	esac
+
+	if [ "${mode}" = "quiet" ]; then
+		${ECHO} "${_val}"
+	else
+		${ECHO} "${_key}=\"${_val}\""
+	fi
+
+	return 0
+}
+
+if [ -n "${CIX_OTHER_ARGS}" ]; then
+	for _key in ${CIX_OTHER_ARGS}; do
+		cget_one "${_key}"
+	done
+else
+	_q="SELECT key,value FROM ${CGROUP_TABLE} WHERE jname='${jname}' ORDER BY key"
+	if [ "${mode}" = "quiet" ]; then
+		_q="SELECT value FROM ${CGROUP_TABLE} WHERE jname='${jname}' ORDER BY key"
+	fi
+	cbsdsqlro ${CGROUP_DB} "${_q}" | while IFS='|' read _key _val; do
+		[ -z "${_key}" ] && continue
+		if [ "${mode}" = "quiet" ]; then
+			${ECHO} "${_val}"
+		else
+			${ECHO} "${_key}=\"${_val}\""
+		fi
+	done
+fi
+
+exit 0

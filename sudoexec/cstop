@@ -1,0 +1,175 @@
+#!/usr/bin/env cbsd
+#v0.1
+CBSDMODULE="cgroup"
+CIXARG=""
+CIXOPTARG="jname inter quiet"
+MYDESC="Stop cgroup container"
+ADDHELP="
+${H3_COLOR}Description${N0_COLOR}:
+
+Stop a running Linux cgroup container: cgroup.kill (kernel >= 5.14)
+with SIGKILL fallback, remove the container cgroup, update jails.
+
+${H3_COLOR}Options${N0_COLOR}:
+
+ ${N2_COLOR}jname=${N0_COLOR} - container name (required).
+
+Without arguments, an interactive picker of running containers is
+shown. Multiple container names and wildcards (e.g. 'test*') are
+accepted.
+
+${H3_COLOR}Examples${N0_COLOR}:
+
+  # cbsd cstop
+  # cbsd cstop c1
+  # cbsd cstop jname=c1
+
+${H3_COLOR}See also${N0_COLOR}:
+
+  cbsd cstart --help
+
+"
+
+. ${subrdir}/nc.subr
+. ${subrdir}/time.subr
+. ${strings}
+. ${CIX_DISTDIR}/cgroupctl/cgroup.subr
+
+cixinit
+
+gettime st_time
+
+. ${subrdir}/tools.subr		# for select_jail_by_list
+. ${subrdir}/jlist_init.subr
+
+select_jail_by_list_status="On"
+init_jlist_args -e cgroup
+
+# no jname=: pick from positional args (or interactive picker, done
+# inside init_jlist_args), validate each against the cgroup engine
+JLIST=
+if [ -z "${jname}" ]; then
+	jail_num=0
+	for i in ${TMP_JLIST}; do
+		exist=
+		cbsdsqlro_vars local "SELECT jname FROM jails WHERE jname='${i}' AND emulator='cgroup' LIMIT 1" exist
+		[ -n "${exist}" ] || continue
+		if [ -n "${JLIST}" ]; then
+			JLIST="${JLIST} ${i}"
+		else
+			JLIST="${i}"
+		fi
+		if [ ${jail_num} -eq 0 ]; then
+			jname="${i}"
+		else
+			# when > 1, jname unused below
+			unset jname
+		fi
+		jail_num=$(( jail_num + 1 ))
+	done
+
+	# multiple containers: sequential non-interactive stop
+	if [ ${jail_num} -gt 1 ]; then
+		cbsdlogger NOTICE ${CIX_APP}: executing for multiple stopping: ${JLIST}
+		for jname in ${JLIST}; do
+			/usr/local/bin/cbsd cstop inter=0 jname=${jname}
+		done
+		err 0 "${N1_COLOR}Multiple stop: ${N2_COLOR}done${N0_COLOR}"
+	fi
+fi
+
+[ -z "${jname}" ] && err 1 "cstop: give me jname"
+
+cbsdsqlro_vars local "SELECT jid,path,ip4_addr,interface FROM jails WHERE jname='${jname}' AND emulator='cgroup' LIMIT 1" _jid _rootfs _ip4_addr _iface
+[ -z "${_rootfs}" ] && err 1 "cstop: no such cgroup container: ${jname}"
+
+capture CG cgroup_cg_path "${jname}"
+if [ "${_jid}" = "0" ]; then
+	# stale-DB self-heal: the row says not-running but the cgroup still
+	# has live processes ( raced stop / cstart killed mid-flight, e.g.
+	# by a SIGKILLed cbsdd ): stop it for real instead of leaking it
+	capture _livep ${FIND_CMD} "${CG}" -name cgroup.procs -exec cat {} \; 2>/dev/null
+	if [ ! -d "${CG}" ] || [ -z "${_livep}" ]; then
+		echo "[*] ${jname} is not running"
+		exit 0
+	fi
+fi
+
+# RW layer location: canonical layout (jail/<jname>/upper) or legacy
+capture JDIR cgroup_jdir "${jname}"
+if [ "${_rootfs}" = "${workdir}/jails/${jname}" ] && [ -d "${JDIR}" ]; then
+	UPPER="${JDIR}/upper"
+else
+	UPPER="${_rootfs}/upper"
+fi
+
+if [ -f "${CG}/cgroup.kill" ]; then
+	echo 1 > "${CG}/cgroup.kill"
+else
+	# fallback: SIGKILL every pid in the tree
+	( cd "${CG}" 2>/dev/null && cat cgroup.procs cgroup.threads 2>/dev/null ) | while read -r _pid; do
+		[ -n "${_pid}" ] && kill -9 "${_pid}" 2>/dev/null
+	done
+fi
+
+# wait until the whole cgroup subtree drains
+_n=0
+while [ ${_n} -lt 60 ]; do
+	capture _pids ${FIND_CMD} "${CG}" -name cgroup.procs -exec cat {} \; 2>/dev/null
+_pids=${_pids%% *}
+	[ -z "${_pids}" ] && break
+	sleep 0.5
+	_n=$(( _n + 1 ))
+done
+[ -n "${_pids}" ] && echo "[!] warning: ${jname} still has live processes: ${_pids}"
+
+rmdir "${CG}" 2>/dev/null
+
+# the overlay was mounted on the host side for the merged view: detach
+# it now that the container is gone ( lazy fallback: a host process,
+# e.g. mc or rsync, may still sit in the merged tree )
+if [ -n "${UPPER}" ]; then
+	_merged="${UPPER%upper}merged"
+	if grep -qs " ${_merged} overlay" /proc/mounts; then
+		umount "${_merged}" 2>/dev/null || umount -l "${_merged}" 2>/dev/null
+	fi
+fi
+rmdir "${CG%/*}" 2>/dev/null
+
+# pivot_root leftover: the old_root placeholder in the RW layer
+[ -d "${UPPER}/old_root" ] && rm -rf "${UPPER}/old_root"
+
+# exclusive net: tear down the veth pair (the /32 route dies with it)
+capture _netmode cgroup_net_mode "${jname}"
+if [ "${_netmode}" = "exclusive" ]; then
+	cgroup_net_exclusive_down "${jname}"
+fi
+
+# release jails row first: the alias refcount check below counts only
+# OTHER running containers
+cbsdsqlrw local "UPDATE jails SET status=0,jid=0,state_time=datetime('now','localtime') WHERE jname='${jname}'"
+
+# shared-IP: drop aliases that no other running container still uses
+if [ -n "${_ip4_addr}" ] && [ "${_ip4_addr}" != "0" ]; then
+	if [ -z "${_iface}" ] || [ "${_iface}" = "0" ] || [ "${_iface}" = "auto" ]; then
+		capture _iface cgroup_net_iface "" "${_ip4_addr%%,*}"
+	fi
+	if [ -n "${_iface}" ]; then
+		capture _alist ${TR_CMD} ',' ' ' <<< "${_ip4_addr}"
+		for _a in ${_alist}; do
+			[ -n "${_a}" ] || continue
+			cgroup_alias_del "${_iface}" "${_a%%/*}"
+		done
+	fi
+fi
+
+echo "[+] ${jname} stopped"
+
+gettime end_time
+diff_time=$(( end_time - st_time ))
+capture diff_time displaytime ${diff_time}
+
+[ ${quiet:-0} -ne 1 ] && ${ECHO} "${N1_COLOR}${CIX_APP} done ${N2_COLOR}in ${diff_time}${N0_COLOR}"
+cbsdlogger NOTICE ${CIX_APP}: container ${jname} stopped in ${diff_time}
+
+exit 0

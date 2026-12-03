@@ -1,0 +1,402 @@
+if [ ! "$_CBSD_CGROUP_SUBR" ]; then
+_CBSD_CGROUP_SUBR=1
+###
+
+# Shared helpers for the cgroup engine (front-side, unprivileged).
+# Privileged cgroupfs/rootfs operations live in sudoexec/c* scripts.
+#
+# Style: no subshells - use capture/cbsdsqlro_vars builtins and
+# parameter expansion (see bin/cbsdsh/README.ru.md).
+
+# cgroup engine DB (EAV store)
+CGROUP_DB="cgroup"
+CGROUP_TABLE="cgroup_settings"
+
+# self-register EAV table into ${dbdir}/cgroup.sqlite (idempotent)
+cgroup_db_init()
+{
+	env workdir=${workdir} ${CIX_BIN} ${miscdir}/updatesql \
+		${dbdir}/cgroup.sqlite \
+		${CIX_DISTDIR}/cgroupctl/share/local-cgroup_settings.schema \
+		${CGROUP_TABLE}
+}
+
+# cgroup_jail_path <jname>: rootfs path of container from jails table
+cgroup_jail_path()
+{
+	local _path=
+	cbsdsqlro_vars local "SELECT path FROM jails WHERE jname='${1}' AND emulator='cgroup' LIMIT 1" _path
+	echo "${_path}"
+}
+
+# cgroup_jid <jname>: PID of container init (0 if not running)
+cgroup_jid()
+{
+	local _jid=
+	cbsdsqlro_vars local "SELECT jid FROM jails WHERE jname='${1}' AND emulator='cgroup' LIMIT 1" _jid
+	[ -z "${_jid}" ] && _jid=0
+	echo "${_jid}"
+}
+
+# cgroup_cg_path <jname>: host cgroup v2 directory for container
+cgroup_cg_path()
+{
+	echo "/sys/fs/cgroup/cbsd.slice/${1}.scope"
+}
+
+# cgroup_jdir <jname>: canonical per-container directory (the "dataset"
+# analog of ~cbsd/vm/<VM>: upper, work, merged, meta, control files).
+# jails/, jails-data/ and jails-system/ hold back-compat symlinks.
+cgroup_jdir()
+{
+	echo "${workdir:-/usr/jails}/jail/$1"
+}
+
+# cgroup_procs <jname>: pid of container init (lives in its own pid ns),
+# 0 if not running. Container systemd may keep pid1 in a sub-cgroup
+# (init.scope), so scan the whole subtree.
+cgroup_procs()
+{
+	local _cg= _p= _pid= _hostpidns= _procs= _ns=
+	capture _cg cgroup_cg_path "$1"
+	[ ! -d "${_cg}" ] && { echo 0; return 0; }
+	capture _hostpidns readlink /proc/self/ns/pid
+	capture _procs ${FIND_CMD} "${_cg}" -name cgroup.procs -exec cat {} \; 2>/dev/null
+	for _p in ${_procs}; do
+		capture _ns readlink /proc/${_p}/ns/pid 2>/dev/null
+		[ "${_ns}" = "${_hostpidns}" ] && continue
+		_pid="${_p}"
+		break
+	done
+	[ -z "${_pid}" ] && _pid=0
+	echo "${_pid}"
+}
+
+# cgroup_set <jname> <key> <value>: upsert EAV row
+cgroup_set()
+{
+	local _val="$3"
+	cbsdsqlrw ${CGROUP_DB} "INSERT INTO ${CGROUP_TABLE} (jname,key,value) VALUES ('${1}','${2}','${_val}') ON CONFLICT(jname,key) DO UPDATE SET value=excluded.value"
+}
+
+# carg_bytes <value>: convert size suffix (k/m/g/t, case-insensitive)
+# to bytes for cgroupfs writes; pass 'max' and plain numbers through
+carg_bytes()
+{
+	local _v="$1" _num=
+	case "${_v}" in
+		max|"") echo "${_v}"; return 0 ;;
+		*[kK])
+			_num=${_v%[kK]}
+			echo $(( _num * 1024 ))
+			;;
+		*[mM])
+			_num=${_v%[mM]}
+			echo $(( _num * 1024 * 1024 ))
+			;;
+		*[gG])
+			_num=${_v%[gG]}
+			echo $(( _num * 1024 * 1024 * 1024 ))
+			;;
+		*[tT])
+			_num=${_v%[tT]}
+			echo $(( _num * 1024 * 1024 * 1024 * 1024 ))
+			;;
+		*) echo "${_v}" ;;
+	esac
+}
+
+# cgroup_unset <jname> <key>
+cgroup_unset()
+{
+	cbsdsqlrw ${CGROUP_DB} "DELETE FROM ${CGROUP_TABLE} WHERE jname='${1}' AND key='${2}'"
+}
+
+# --- shared-IP networking ---
+# Container shares the host network namespace (no --net in unshare),
+# exactly like a FreeBSD shared-IP jail: lo0 is the host loopback and
+# is always shared; container IPs are aliases on a host interface.
+
+# cgroup_net_iface <override> <ip>: interface name for shared-IP aliases.
+# override ( 'auto'/0/empty means auto-detect ) wins; auto-detect picks
+# the interface of the route toward the container IP ( 'ip route get' ),
+# falling back to the default-route interface.
+cgroup_net_iface()
+{
+	local _override="$1" _ip="$2" _out= _iface=
+	case "${_override}" in
+		""|"0"|"auto") _override= ;;
+	esac
+	if [ -n "${_override}" ]; then
+		echo "${_override}"
+		return 0
+	fi
+	if [ -n "${_ip}" ]; then
+		capture _out ip -4 route get "${_ip%%/*}" 2>/dev/null
+		case "${_out}" in
+			*" dev "*)
+				_iface=${_out#*dev }
+				_iface=${_iface%% *}
+				;;
+		esac
+		[ -n "${_iface}" ] && { echo "${_iface}"; return 0; }
+	fi
+	capture _out ip -4 route show default 2>/dev/null
+	case "${_out}" in
+		*" dev "*)
+			_iface=${_out#*dev }
+			_iface=${_iface%% *}
+			;;
+	esac
+	echo "${_iface}"
+}
+
+# cgroup_addr_valid <ip>[/<plen>]: 0 = valid IPv4 addr (octets <= 255)
+cgroup_addr_valid()
+{
+	echo "$1" | ${GREP_CMD} -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$' || return 1
+	local _o=
+	local IFS=.
+	for _o in ${1%%/*}; do
+		[ "${_o}" -le 255 ] || return 1
+	done
+	return 0
+}
+
+# cgroup_alias_add <iface> <ip>[/<plen>]: idempotent; bare IP inherits
+# the primary address prefix of the interface (fallback /32)
+cgroup_alias_add()
+{
+	local _iface="$1" _addr="$2" _ip= _plen= _addrout=
+	_ip="${_addr%%/*}"
+	# already present - nothing to do (idempotent / shared IP)
+	capture _addrout ip -4 addr show dev "${_iface}" 2>/dev/null
+	case "${_addrout}" in
+		*"inet ${_ip}/"*) return 0 ;;
+	esac
+	_plen="${_addr##*/}"
+	if [ "${_plen}" = "${_addr}" ]; then
+		# no prefix: reuse primary address prefix of the interface
+		_plen=${_addrout#*inet }
+		_plen=${_plen%% *}
+		_plen=${_plen##*/}
+		[ -z "${_plen}" ] && _plen=32
+	fi
+	ip addr add "${_ip}/${_plen}" dev "${_iface}" 2>/dev/null
+}
+
+# cgroup_alias_del <iface> <ip>: remove alias unless another running
+# cgroup container still uses the same address
+cgroup_alias_del()
+{
+	local _iface="$1" _ip="$2" _inuse=
+	cbsdsqlro_vars local "SELECT COUNT(jname) FROM jails WHERE emulator='cgroup' AND status=1 AND (ip4_addr LIKE '%${_ip}/%' OR ip4_addr LIKE '%${_ip}' OR ip4_addr LIKE '${_ip}%')" _inuse
+	[ "${_inuse}" != "0" ] && return 0
+	ip addr del "${_ip}" dev "${_iface}" 2>/dev/null || \
+		ip addr del "${_ip}/32" dev "${_iface}" 2>/dev/null
+}
+
+# cgroup_net_veth <jname>: deterministic veth pair names for exclusive
+# mode (IFNAMSIZ-safe: 'cbs' + 8 hex of md5 + 'h'/'e'); prints both names
+cgroup_net_veth()
+{
+	local _md5= _h=
+	capture _md5 ${miscdir}/cbsd_md5 "$1"
+	capture _h substr --pos=1 --len=8 --str="${_md5}"
+	echo "cbs${_h}h cbs${_h}e"
+}
+
+# cgroup_net_exclusive_up <jname> <ip>[/<plen>] <parent> <bgpid>:
+# wired /32 routing setup (no NAT, no bridge): veth pair, host end gets
+# 169.254.1.1 as gateway, /32 route to container IP, proxy_arp on the
+# parent so LAN ARPs for the container IP reach the host. Prints the
+# container-side veth name.
+cgroup_net_exclusive_up()
+{
+	local _jname="$1" _addr="$2" _parent="$3" _bgpid="$4"
+	local _hveth= _ceveth= _vethpair= _ip= _plen=
+	capture _vethpair cgroup_net_veth "${_jname}"
+	_hveth=${_vethpair%% *}
+	_ceveth=${_vethpair##* }
+	_ip="${_addr%%/*}"
+	_plen="${_addr##*/}"
+	[ "${_plen}" = "${_addr}" ] && _plen=32
+	# idempotent: leftover from a crashed run
+	ip link del "${_hveth}" 2>/dev/null
+	ip link add "${_hveth}" type veth peer name "${_ceveth}" || return 1
+	ip addr add 169.254.1.1/32 dev "${_hveth}" 2>/dev/null
+	ip link set "${_hveth}" up || { ip link del "${_hveth}"; return 1; }
+	# move container end into the container netns (unshare wrapper pid)
+	ip link set "${_ceveth}" netns "${_bgpid}" 2>/dev/null || { ip link del "${_hveth}"; return 1; }
+	ip route add "${_ip}/${_plen}" dev "${_hveth}" 2>/dev/null || true
+	# LAN must learn the container IP points at this host
+	[ -n "${_parent}" ] && echo 1 > "/proc/sys/net/ipv4/conf/${_parent}/proxy_arp" 2>/dev/null
+	echo "${_ceveth}"
+}
+
+# cgroup_net_exclusive_down <jname>: tear down veth pair (the /32 route
+# dies with the link)
+cgroup_net_exclusive_down()
+{
+	local _vethpair= _hveth= _ceveth=
+	capture _vethpair cgroup_net_veth "$1"
+	_hveth=${_vethpair%% *}
+	_ceveth=${_vethpair##* }
+	ip link del "${_hveth}" 2>/dev/null
+}
+
+# cgroup_net_mode <jname>: EAV net.mode ('shared' default).
+# EAV vnet=1 is an alias for net.mode=exclusive (CBSD jail vnet=
+# compatibility) and takes precedence.
+cgroup_net_mode()
+{
+	local _mode= _vnet=
+	cbsdsqlro_vars ${CGROUP_DB} "SELECT value FROM ${CGROUP_TABLE} WHERE jname='${1}' AND key='vnet'" _vnet
+	case "${_vnet}" in
+		1|on|yes|true) echo "exclusive"; return 0 ;;
+	esac
+	cbsdsqlro_vars ${CGROUP_DB} "SELECT value FROM ${CGROUP_TABLE} WHERE jname='${1}' AND key='net.mode'" _mode
+	: "${_mode:=shared}"
+	echo "${_mode}"
+}
+
+# cgroup_base_path <name>: resolve a basejail name to its directory.
+# Accepts: absolute path, full 'base_debian_amd64_trixie', short
+# 'debian_amd64_trixie', or unique suite suffix 'trixie'.
+# NB: cbsdsh runs with glob off (set -f), so enumerate via cix_read_dir.
+cgroup_base_path()
+{
+	local _n="$1" _bj= _dlist= _f=
+	[ -z "${_n}" ] && return 1
+	_bj="${workdir:-/usr/jails}/basejail"
+	[ -d "${_n}" ] && { echo "${_n}"; return 0; }
+	[ -d "${_bj}/${_n}" ] && { echo "${_bj}/${_n}"; return 0; }
+	[ -d "${_bj}/base_${_n}" ] && { echo "${_bj}/base_${_n}"; return 0; }
+	capture _dlist cix_read_dir "${_bj}"
+	for _f in ${_dlist}; do
+		case "${_f}" in
+			base_*_${_n})
+				[ -d "${_bj}/${_f}" ] && { echo "${_bj}/${_f}"; return 0; }
+				;;
+		esac
+	done
+	return 1
+}
+
+# --- login/exec helpers (clogin/cexec) ---
+
+# cgroup_host_arch: normalized host machine (CBSD naming)
+cgroup_host_arch()
+{
+	local _m=
+	capture _m uname -m
+	case "${_m}" in
+		x86_64) echo amd64 ;;
+		i386|i486|i586|i686) echo i386 ;;
+		aarch64) echo arm64 ;;
+		armv[67]*|arm) echo arm ;;
+		riscv64) echo riscv64 ;;
+		ppc64le) echo ppc64le ;;
+		ppc64) echo ppc64 ;;
+		s390x) echo s390x ;;
+		*) echo "${_m}" ;;
+	esac
+}
+
+# cgroup_elf_arch <file>: guest arch from ELF e_machine (two raw bytes
+# read little-endian and composed arithmetically).
+# Prints arch name; empty output when file is missing/not ELF/unknown.
+cgroup_elf_arch()
+{
+	local _m=
+	[ -r "${1}" ] || return 0
+	set -- $( od -An -tu1 -j18 -N2 "${1}" 2>/dev/null )
+	[ $# -ne 2 ] && return 0
+	_m=$(( $1 + $2 * 256 ))
+	case "${_m}" in
+		62) echo amd64 ;;
+		183) echo arm64 ;;
+		40) echo arm ;;
+		243) echo riscv64 ;;
+		3) echo i386 ;;
+		21) echo ppc64le ;;
+		22) echo s390x ;;
+	esac
+	return 0
+}
+
+# cgroup_qemu_bin <arch>: qemu-user binary name for guest arch
+cgroup_qemu_bin()
+{
+	case "$1" in
+		amd64) echo qemu-x86_64 ;;
+		i386) echo qemu-i386 ;;
+		arm64) echo qemu-aarch64 ;;
+		arm) echo qemu-arm ;;
+		riscv64) echo qemu-riscv64 ;;
+		ppc64le) echo qemu-ppc64le ;;
+		ppc64) echo qemu-ppc64 ;;
+		s390x) echo qemu-s390x ;;
+	esac
+	return 0
+}
+
+# cgroup_qemu_prefix <jdir> <path> <guestarch>: command prefix (paths as
+# seen INSIDE the container) to run guest binaries; empty for native arch.
+# When the host qemu-user binary is missing inside the container rootfs,
+# it is copied into the container RW layer (overlay upper dir) on demand.
+# Prints error text to stdout and returns 1 when no emulator is available.
+cgroup_qemu_prefix()
+{
+	local _jdir="$1" _path="$2" _guest="$3" _host= _qbin= _qhost= _qdst=
+	capture _host cgroup_host_arch
+	[ "${_guest}" = "${_host}" ] && return 0
+	capture _qbin cgroup_qemu_bin "${_guest}"
+	if [ -z "${_qbin}" ]; then
+		echo "no qemu-user emulation for arch: ${_guest}"
+		return 1
+	fi
+	if [ -x "${_path}/.cbsd-qemu/${_qbin}" ]; then
+		echo "/.cbsd-qemu/${_qbin}"
+		return 0
+	fi
+	for _qhost in "/usr/bin/${_qbin}-static" "/usr/bin/${_qbin}"; do
+		[ -x "${_qhost}" ] || continue
+		# only a statically linked qemu survives inside the foreign
+		# rootfs (dynamic ones need host libs that are not there)
+		${LDD_CMD} "${_qhost}" 2>&1 | ${GREP_CMD} -q "not a dynamic" || continue
+		# overlay mode: upper is the RW layer visible as / inside
+		if [ -d "${_jdir}/upper" ]; then
+			_qdst="${_jdir}/upper/.cbsd-qemu"
+			mkdir -p "${_qdst}" 2>/dev/null
+			${CP_CMD} "${_qhost}" "${_qdst}/${_qbin}" 2>/dev/null && {
+				echo "/.cbsd-qemu/${_qbin}"
+				return 0
+			}
+		fi
+		# plain rootfs mode: write directly (best effort)
+		if [ -d "${_path}" ] && [ -w "${_path}" ]; then
+			mkdir -p "${_path}/.cbsd-qemu" 2>/dev/null
+			${CP_CMD} "${_qhost}" "${_path}/.cbsd-qemu/${_qbin}" 2>/dev/null && {
+				echo "/.cbsd-qemu/${_qbin}"
+				return 0
+			}
+		fi
+	done
+	echo "host has no ${_qbin} ( install qemu-user-static for ${_guest} containers )"
+	return 1
+}
+
+# cgroup_running_container <jname>: validate container exists (ret 2) and
+# is running (ret 1); prints jid (pid of container init)
+cgroup_running_container()
+{
+	local _cnt=
+	[ -z "${1}" ] && return 2
+	cbsdsqlro_vars local "SELECT COUNT(jname) FROM jails WHERE jname='${1}' AND emulator='cgroup'" _cnt
+	[ "${_cnt}" = "0" ] && return 2
+	cgroup_jid "${1}"
+}
+
+###
+fi

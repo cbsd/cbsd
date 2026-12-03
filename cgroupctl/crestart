@@ -1,0 +1,76 @@
+#!/usr/bin/env cbsd
+#v0.1
+CBSDMODULE="cgroup"
+CIXARG=""
+CIXOPTARG="jname"
+MYDESC="Cgroup container cstop cstart sequence"
+ADDHELP="${H3_COLOR}Description${N0_COLOR}:
+  Stop-start sequence for a list of cgroup containers.
+
+  You may want to reload all active containers: to do this, just use the
+  mask '*' as the 'jname'.
+
+${H3_COLOR}Options${N0_COLOR}:
+  jname=<name>  ; target container. If jname='*' or jname='pri*' then restart all containers
+                ; or containers whose names begin with 'pri', e.g. 'prison1', 'prisonX'
+
+${H3_COLOR}Examples${N0_COLOR}:
+  cbsd crestart
+  cbsd crestart jail1 jail2
+  cbsd crestart jname='*'
+
+${H3_COLOR}See also${N0_COLOR}:
+  cbsd cstart --help
+  cbsd cstop --help
+"
+
+. ${subrdir}/nc.subr
+. ${strings}
+. ${tools}
+
+if [ -z "$1" ]; then
+	select_jail_by_list -s "List of online cgroup containers" -e cls -a "On" -r ${sqlreplica}
+else
+	jname="$*"
+fi
+
+cixinit
+
+[ -z "${jname}" ] && return 0
+
+emulator="cgroup"	# for jname_is_multiple
+jname_is_multiple
+
+if [ -z "${jail_list}" ]; then
+	jail_list="${jname}"
+fi
+
+. ${subrdir}/time.subr
+gettime st_time
+
+for jname in ${jail_list}; do
+	exist=
+	cbsdsqlro_vars local "SELECT jname FROM jails WHERE jname='${jname}' AND emulator='cgroup' LIMIT 1" exist
+	if [ -z "${exist}" ]; then
+		echo "${N1_COLOR}no such container: ${N2_COLOR}${jname}${N0_COLOR}"
+		continue
+	fi
+
+	cbsdlogger NOTICE ${CIX_APP}: restarting ${jname}
+
+	# non-interactive stop/start, single container at a time
+	/usr/local/bin/cbsd cstop inter=0 jname=${jname}
+	/usr/local/bin/cbsd cstart inter=0 jname=${jname}
+
+	gettime end_time
+	diff_time=$(( end_time - st_time ))
+	capture diff_time displaytime ${diff_time}
+	echo "${N1_COLOR}${CIX_APP} ${jname} ${N2_COLOR}restarted in ${diff_time}${N0_COLOR}"
+done
+
+gettime end_time
+diff_time=$(( end_time - st_time ))
+capture diff_time displaytime ${diff_time}
+echo "${N1_COLOR}${CIX_APP} done ${N2_COLOR}in ${diff_time}${N0_COLOR}"
+
+exit 0

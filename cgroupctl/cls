@@ -1,0 +1,237 @@
+#!/usr/bin/env cbsd
+#v0.2
+CBSDMODULE="cgroup"
+CIXARG=""
+CIXOPTARG="display header hidden jname order"
+MYDESC="List cgroup containers and status"
+ADDHELP="
+${H3_COLOR}Description${N0_COLOR}:
+
+The script shows the table of cgroup containers. You can adjust the content
+of the column through the display= parameter.
+You can limit scope of containers via arg list: 'cbsd cls c1 c2'
+Also, you can get list of the containers with specified condition ( by SQL
+field, e.g. to show only running containers:
+'cbsd cls WHERE status=1'
+
+${H3_COLOR}Options${N0_COLOR}:
+
+ ${N2_COLOR}display=${N0_COLOR}  - comma separated list of columns to display.
+             Default value: jname,jid,ip4_addr,host_hostname,path,status
+             jails table columns (e.g. ver, interface, emulator) as well as
+             engine EAV keys (e.g. net.mode, base, memory.max, pids.max,
+             cpu.max) are available as columns.
+             Default display= setting can be reassigned globally via ~cbsd/cls.conf;
+ ${N2_COLOR}header=${N0_COLOR}   - when set to 0 - don't print header.
+ ${N2_COLOR}hidden=${N0_COLOR}   - show hidden env as well? 1 (default) - show, 0 - skip.
+ ${N2_COLOR}jname=${N0_COLOR}    - limit list by 'jname=' env only, alias for: cbsd cls xx';
+ ${N2_COLOR}order=${N0_COLOR}    - sort order, 'asc' (default) or 'desc'.
+
+${H3_COLOR}Examples${N0_COLOR}:
+
+ # cbsd cls
+ # cbsd cls c1 c2
+ # cbsd cls header=0 display=jname,status,ip4_addr
+ # cbsd cls display=jname,net.mode,base,memory.max,status
+ # cbsd cls ver=trixie WHERE status=1
+
+${H3_COLOR}See also${N0_COLOR}:
+
+ cbsd cget --help
+ cat ~cbsd/etc/defaults/cls.conf
+
+"
+EXTHELP="wf_cls"
+
+. ${subrdir}/nc.subr
+. ${strings}
+. ${tools}
+. ${nodes}
+. ${CIX_DISTDIR}/cgroupctl/cgroup.subr
+. ${CIX_DISTDIR}/cgroupctl/share/cgroup-arg
+
+readconf cls.conf
+cixinit
+
+[ ! -d "${workdir}" ] && err 1 "${N1_COLOR}${CIX_APP}: no such workdir: ${N2_COLOR}${workdir}${N0_COLOR}"
+
+[ -n "${display}" ] && odisplay="${display}"	# store original display settings
+ohidden="${hidden}"				# show hidden env?
+
+# defaults
+[ -z "${hidden}" ] && hidden=1
+show_hidden="${hidden}"
+unset hidden
+
+[ -z "${display}" -a -z "${odisplay}" ] && display="jname,jid,ip4_addr,host_hostname,path,status"
+[ -z "${order}" ] && order="asc"
+
+#remove commas for loop action on header
+capture mydisplay ${TR_CMD} ',' '  ' <<< "${display}"
+
+# upper for header
+capture myheader ${TR_CMD} '[:lower:]' '[:upper:]' <<< "${mydisplay}"
+
+conv_status()
+{
+	local _maintain_reason=
+
+	case "${status}" in
+		0)
+			status="Off"
+			;;
+		1)
+			status="On"
+			;;
+		2)
+			status="Slave"
+			;;
+		3)
+			cbsdsqlro_vars local "SELECT maintenance FROM jails WHERE jname='${jname}'" _maintain_reason
+			if [ -n "${_maintain_reason}" -a "${_maintain_reason}" != "0" ]; then
+				status="Maintenance:${_maintain_reason}"
+			else
+				status="Maintenance"
+			fi
+			;;
+		*)
+			status="Unknown"
+			;;
+	esac
+}
+
+show_header()
+{
+	local _header="${H1_COLOR}${BOLD}${myheader}${N0_COLOR}"
+	[ ${header} -eq 1 ] && ${ECHO} ${_header}
+}
+
+# -j $jname
+# -u 1 - always show status as "Unregister"
+populate_output_data()
+{
+	local unregister="0"
+
+	printf "${N0_COLOR}" # for column sort
+
+	while getopts "j:s:u:" opt; do
+		case "${opt}" in
+			j) jname="${OPTARG}" ;;
+			s) sqlfile="${OPTARG}" ;;
+			u) unregister="1" ;;
+		esac
+		shift $(($OPTIND - 1))
+	done
+
+	[ -z "${sqlfile}" ] && sqlfile="local"
+
+	if [ "${jid}" != "0" ]; then
+		printf "${N2_COLOR}"
+	else
+		printf "${N4_COLOR}"
+	fi
+
+	#populate values for in output string
+	for _i in ${mydisplay}; do
+		_val=
+
+		# engine EAV key? (net.mode, base, memory.max, ...)
+		case "${_i}" in
+			jname|jid|hidden|ip4_addr|host_hostname|path|status|ver|interface|emulator|nodename)
+				eval _val=\$$_i
+				[ "${unregister}" = "1" -a "${_i}" = "status" ] && _val="Unregister"
+				[ "${_i}" = "ip4_addr" -a -z "${_val}" ] && _val="0"
+				;;
+			*)
+				cbsdsqlro_vars ${CGROUP_DB} "SELECT value FROM ${CGROUP_TABLE} WHERE jname='${jname}' AND key='${_i}'" _val
+				;;
+		esac
+
+		[ -z "${_val}" ] && _val="\-"
+		printf "${_val} "
+	done
+
+	printf "${N0_COLOR}\n"
+}
+
+# $1 - which file from. Eg: local
+show_jaildata_from_sql()
+{
+	local _i=
+
+	#   set sqlfile for ". rcconf" including
+	if [ -n "${1}" ]; then
+		sqlfile="$1"
+	else
+		sqlfile="local"
+	fi
+
+	cbsdsqlquery ${sqlfile} "SELECT jname,jid,hidden,ip4_addr,host_hostname,path,status,ver,interface FROM jails WHERE emulator='cgroup' ${additional_condition} ORDER BY jname ${order}" | while read j; do
+		jname="${j@.jname}"
+		jid="${j@.jid}"
+		hidden="${j@.hidden}"
+		ip4_addr="${j@.ip4_addr}"
+		host_hostname="${j@.host_hostname}"
+		path="${j@.path}"
+		status="${j@.status}"
+		ver="${j@.ver}"
+		interface="${j@.interface}"
+
+		if [ -n "${jname_only}" ]; then
+			# limited output
+			_skip=1
+			for i in ${jname_only}; do
+				[ "${i}" = "${jname}" ] && _skip=0
+			done
+			[ ${_skip} -eq 1 ] && continue
+		fi
+
+		[ -z "${hidden}" ] && hidden=0		# broken schema?
+		# skip hidden env when show_hidden=0
+		[ ${hidden} -eq 1 -a ${show_hidden} -eq 0 ] && continue
+
+		conv_status
+		populate_output_data -j ${jname} -s ${sqlfile}
+	done
+}
+
+show_local()
+{
+	local _errcode= _status=
+
+	show_header
+
+	show_jaildata_from_sql local
+}
+
+show_jails()
+{
+	show_local
+}
+
+#### MAIN
+[ -z "${header}" ] && header=1
+if [ -n "${CIXINIT_SQL_CONDITION}" ]; then
+	additional_condition="AND ${CIXINIT_SQL_CONDITION}"
+else
+	additional_condition=
+fi
+
+for i in ${CIX_OTHER_ARGS}; do
+	strpos --str="${i}" --search="="
+	_pos=$?
+	if [ ${_pos} -eq 0 ]; then
+		# not params=value form
+		if [ -z "${jname}" ]; then
+			jname="${i}"
+		else
+			jname="${jname} ${i}"
+		fi
+	fi
+done
+
+jname_only="${jname}"
+
+show_jails | ${COLUMN_CMD} -t
+
+exit 0

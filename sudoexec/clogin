@@ -1,0 +1,233 @@
+#!/usr/bin/env cbsd
+# shellcheck shell=sh disable=2086,1090,2154,2166,3043,1091,2034
+#v0.2
+CIXARG=""
+CIXOPTARG="jname dir shell user"
+MYDESC="Login into running cgroup container"
+CBSDMODULE="cgroup"
+ADDHELP="
+${H3_COLOR}Description${N0_COLOR}:
+
+ Open an interactive shell inside a running Linux cgroup
+ container by entering its pid/mount/uts/ipc namespaces (nsenter(1)).
+ Without jname - interactive selection of a running container.
+
+ Non-native architecture containers are entered through qemu-user
+ emulation when available on the host ( qemu-user-static ).
+
+${H3_COLOR}Options${N0_COLOR}:
+
+ ${N2_COLOR}jname${N0_COLOR}   - target container ( interactive selection when omitted );
+ ${N2_COLOR}dir${N0_COLOR}     - the working directory inside the container.
+                 The default is the ~user directory from /etc/passwd;
+ ${N2_COLOR}shell${N0_COLOR}   - shell by default. Default is 'auto' ( try to determine it
+                 ourselves from /etc/passwd ), or specify it in a fixed
+                 way, for example: '/bin/sh';
+ ${N2_COLOR}user${N0_COLOR}    - login via another user. Default is 'root'.
+
+${H3_COLOR}Examples${N0_COLOR}:
+
+ # cbsd clogin
+ # cbsd clogin jname=c1
+ # cbsd clogin jname=c1 user=nobody dir=/tmp shell=/bin/sh
+
+${H3_COLOR}See also${N0_COLOR}:
+
+ cbsd cexec --help
+
+"
+
+. ${subrdir}/nc.subr
+. ${tools}
+. ${strings}
+. ${CIX_DISTDIR}/cgroupctl/cgroup.subr
+
+user=
+ouser=
+dir=
+odir=
+shell=
+oshell=
+
+cixinit
+[ -z "${shell}" ] && shell="auto"
+readconf clogin.conf
+
+# do not leak the host graphics session into the container: X clients
+# would reach the host X server ( shared netns, abstract socket ) and
+# fail on the missing xauth cookie; explicit env= passes it on purpose
+unset DISPLAY XAUTHORITY WAYLAND_DISPLAY XDG_RUNTIME_DIR
+
+login_internal()
+{
+	local _path= _shellfile= _guest= _qpfx= _uid= _gid= _login= _exec= _ret=
+
+	capture _jid cgroup_running_container "${jname}"
+	_ret=$?
+	# NB: capture normalizes any non-zero function exit to 1, so the
+	# "no such container" case is detected by an empty jid
+	if [ -z "${_jid}" ]; then
+		err 1 "${N1_COLOR}clogin: no such cgroup container: ${N2_COLOR}${jname}${N0_COLOR}"
+	fi
+	[ "${_jid}" = "0" ] && err 1 "${N1_COLOR}clogin: ${N2_COLOR}${jname}${N0_COLOR}${N1_COLOR} is not running${N0_COLOR}"
+
+	# live rootfs view of the running container init
+	if [ ! -d "/proc/${_jid}" ]; then
+		# init is gone but the inventory still says On: self-heal
+		cbsdsqlrw local "UPDATE jails SET status=0,jid=0 WHERE jname='${jname}' AND emulator='cgroup'"
+		err 1 "${N1_COLOR}clogin: ${N2_COLOR}${jname}${N0_COLOR}${N1_COLOR} is not running${N0_COLOR}"
+	fi
+	_path="/proc/${_jid}/root"
+	[ -d "${_path}" ] || err 1 "${N1_COLOR}clogin: cannot access container root${N0_COLOR}"
+
+	[ -n "${ouser}" ] && user="${ouser}"
+	[ -z "${user}" ] && user="root"
+
+	# login shell resolution
+	[ -n "${oshell}" ] && shell="${oshell}"
+	[ -z "${shell}" ] && shell="auto"
+	if [ "${shell}" = "auto" ]; then
+		capture shell ${miscdir}/getshell "${_path}/etc/passwd" "${user}" 5
+		case "${shell}" in
+			/*)
+				[ -x "${_path}${shell}" ] || shell=""
+				;;
+			*)
+				shell=""
+				;;
+		esac
+		if [ -z "${shell}" ]; then
+			if [ -x "${_path}/bin/bash" ]; then
+				shell="/bin/bash"
+			elif [ -x "${_path}/bin/sh" ]; then
+				shell="/bin/sh"
+			else
+				err 1 "${N1_COLOR}clogin: unknown environment, unable to login${N0_COLOR}"
+			fi
+		fi
+	else
+		case "${shell}" in
+			/*) ;;
+			*) shell="/bin/${shell}" ;;
+		esac
+		[ -x "${_path}${shell}" ] || err 1 "${N1_COLOR}clogin: no such shell in container: ${N2_COLOR}${shell}${N0_COLOR}"
+	fi
+	_shellfile="${_path}${shell}"
+
+	# uid/gid of the login user inside the container
+	_uid=0
+	_gid=0
+	if [ "${user}" != "root" ]; then
+		capture _uid ${AWK_CMD} -F: -v u="${user}" '$1==u{print $3}' "${_path}/etc/passwd"
+		capture _gid ${AWK_CMD} -F: -v u="${user}" '$1==u{print $4}' "${_path}/etc/passwd"
+		[ -z "${_uid}" ] && err 1 "${N1_COLOR}clogin: no such user in ${jname}: ${N2_COLOR}${user}${N0_COLOR}"
+	fi
+
+	# working directory
+	[ -n "${odir}" ] && dir="${odir}"
+	if [ -z "${dir}" ]; then
+		capture dir ${miscdir}/getshell "${_path}/etc/passwd" "${user}" 4
+	fi
+	case "${dir}" in
+		/*)
+			[ -d "${_path}${dir}" ] || dir=""
+			;;
+		*)
+			dir=""
+			;;
+	esac
+	if [ -z "${dir}" ]; then
+		dir="/home/${user}"
+		[ -d "${_path}${dir}" ] || dir="/"
+	fi
+
+	# guest arch of the login shell and optional qemu-user prefix
+	capture _guest cgroup_elf_arch "${_shellfile}"
+	[ -z "${_guest}" ] && capture _guest cgroup_host_arch
+	capture _qpfx cgroup_qemu_prefix "$( cgroup_jdir ${jname} )" "${_path}" "${_guest}"
+	_ret=$?
+	[ ${_ret} -ne 0 ] && err 1 "${N1_COLOR}clogin: ${N2_COLOR}${_qpfx}${N0_COLOR}"
+
+	if [ -n "${_qpfx}" ]; then
+		_login="${_qpfx} ${shell}"
+		_exec="${_qpfx} /bin/sh"
+	else
+		_login="${shell}"
+		_exec="/bin/sh"
+	fi
+
+	cbsdlogger NOTICE "clogin: login into ${jname}: user=${user} shell=${shell} dir=${dir}"
+
+	# jexec_env ( the jlogin middleware ) builds a clean environment
+	# whitelist inside the binary: TERM/BLOCKSIZE/HOME plus the
+	# jails-system/<jname>/environment(.local) files, same as FreeBSD.
+	# The EAV env= ( cset env= compat, lowest priority ) is merged into
+	# a -e envfile: last line wins, so the order is EAV, environment,
+	# environment.local. qemu-user arch falls back to nsenter: the host
+	# emulator binary is not visible after setns(mnt).
+	set --
+	[ "${user}" != "root" ] && set -- "$@" -U "${user}"
+	[ -n "${dir}" ] && set -- "$@" -d "${dir}"
+	_evcfg="${workdir}/jails-system/${jname}/environment"
+	capture _envrows cbsdsqlro ${CGROUP_DB} "SELECT value FROM ${CGROUP_TABLE} WHERE jname='${jname}' AND key='env'"
+	if [ -n "${_envrows}" ] || [ -r "${_evcfg}" ] || [ -r "${_evcfg}.local" ]; then
+		capture _control cgroup_jdir "${jname}"
+		_evcfg_out="${_control}/.cbev"
+		: > "${_evcfg_out}"
+		for _pair in ${_envrows}; do
+			echo "${_pair}" >> "${_evcfg_out}"
+		done
+		for _src in "${_evcfg}" "${_evcfg}.local"; do
+			[ -r "${_src}" ] && ${CAT_CMD} "${_src}" >> "${_evcfg_out}"
+		done
+		set -- "$@" -e "${_evcfg_out}"
+	fi
+	set -- "$@" "${jname}" "${shell}" -l
+	if [ -z "${_qpfx}" ]; then
+		exec ${miscdir}/jexec_env "$@"
+	fi
+	# shell wrapper for cd: the wrapper shell itself must be
+	# emulated too when the container arch is non-native
+	exec nsenter -t ${_jid} -m -u -i -n -p --setuid ${_uid} --setgid ${_gid} ${_exec} -c "cd '${dir}' 2>/dev/null; exec ${_login} -l"
+}
+
+login_custom()
+{
+	local _jid= _path= _ret=
+
+	capture _jid cgroup_running_container "${jname}"
+	_ret=$?
+	if [ -z "${_jid}" ] || [ "${_jid}" = "0" ]; then
+		err 1 "${N1_COLOR}clogin: ${N2_COLOR}${jname}${N0_COLOR}${N1_COLOR} is not running${N0_COLOR}"
+	fi
+	_path="/proc/${_jid}/root"
+
+	cbsdsqlro_vars local "SELECT ip4_addr,host_hostname FROM jails WHERE jname='${jname}' AND emulator='cgroup' LIMIT 1"
+
+	${ECHO} "${N1_COLOR}Custom login command: ${N2_COLOR}${login_cmd}${N0_COLOR}"
+	export jname jid ip4_addr host_hostname path
+	jid="${_jid}"
+	path="${_path}"
+	exec /bin/sh -c "${login_cmd}"
+}
+
+[ -z "${jname}" ] && jname="$1"
+
+if [ -z "${jname}" ]; then
+	select_jail_by_list -s "List of online cgroup containers" -a "On" -e cls -r ${sqlreplica}
+fi
+[ -z "${jname}" ] && err 1 "${N1_COLOR}clogin: please specify jname=${N0_COLOR}"
+
+# re-read config with per-container overlay when known
+readconf clogin.conf
+
+case "${login_cmd}" in
+	internal|"")
+		login_internal
+		;;
+	*)
+		login_custom
+		;;
+esac
+
+exit 0

@@ -1,0 +1,106 @@
+#!/usr/bin/env cbsd
+#v0.1
+CBSDMODULE="cgroup"
+CIXARG=""
+CIXOPTARG="jname"
+MYDESC="Show RW-layer drift of a container against its RO basejail"
+ADDHELP="
+${H3_COLOR}Description${N0_COLOR}:
+
+For overlayfs containers (created with base=) compare the RW layer
+(path/upper) against the RO basejail: new files, changed files and
+deleted files (whiteouts). Drift is computed on the fly - it is not
+stored anywhere; the RW layer itself lives in the container's own
+directory and counts against the container's disk quota, while the
+base is shared read-only by all containers on it.
+
+${H3_COLOR}Options${N0_COLOR}:
+
+ ${N2_COLOR}jname=${N0_COLOR} - container name (required).
+
+${H3_COLOR}Examples${N0_COLOR}:
+
+  # cbsd cdrift jname=c1
+
+${H3_COLOR}See also${N0_COLOR}:
+
+  cbsd ccreate --help
+
+"
+
+. ${subrdir}/nc.subr
+. ${strings}
+. ${CIX_DISTDIR}/cgroupctl/cgroup.subr
+. ${CIX_DISTDIR}/cgroupctl/share/cgroup-arg
+
+cixinit
+
+[ -z "${jname}" ] && err 1 "cdrift: please specify jname="
+
+cbsdsqlro_vars local "SELECT path FROM jails WHERE jname='${jname}' AND emulator='cgroup' LIMIT 1" _rootfs
+[ -z "${_rootfs}" ] && err 1 "cdrift: no such cgroup container: ${jname}"
+
+# RW layer: canonical layout (jail/<jname>/upper) or legacy
+capture JDIR cgroup_jdir "${jname}"
+if [ "${_rootfs}" = "${workdir}/jails/${jname}" ] && [ -d "${JDIR}" ]; then
+	UPPER="${JDIR}/upper"
+else
+	UPPER="${_rootfs}/upper"
+fi
+
+cbsdsqlro_vars ${CGROUP_DB} "SELECT value FROM ${CGROUP_TABLE} WHERE jname='${jname}' AND key='base'" _base
+[ -z "${_base}" ] && err 1 "cdrift: ${jname} has no base (created without base=, nothing to compare)"
+
+capture BASEDIR cgroup_base_path "${_base}" || err 1 "cdrift: basejail not found: ${_base}"
+[ -d "${UPPER}" ] || err 1 "cdrift: no RW layer at ${UPPER}"
+
+echo "[*] base: ${BASEDIR}"
+capture _duout du -sh "${UPPER}" 2>/dev/null
+echo "[*] RW layer: ${UPPER} ( ${_duout} )"
+echo
+
+_new=0; _chg=0; _del=0
+
+# deleted in container: whiteout char devices in the upper layer
+capture _wlist ${FIND_CMD} "${UPPER}" -type c 2>/dev/null
+for _w in ${_wlist}; do
+	_p="${_w#${UPPER}}"
+	echo "[D] ${_p} (whiteout)"
+	_del=$(( _del + 1 ))
+done
+
+# new and changed files: diff upper against lower
+capture _tmp mktemp
+diff -rq "${BASEDIR}" "${UPPER}" > "${_tmp}" 2>/dev/null
+while IFS= read -r _line; do
+	case "${_line}" in
+		"Files ${BASEDIR}/"*" and ${UPPER}/"*" differ")
+			# Files BASE/x and UPPER/x differ -> changed in RW layer
+			_p="${_line#Files ${BASEDIR}/}"
+			_p="/${_p%% and ${UPPER}/*}"
+			echo "[C] ${_p}"
+			_chg=$(( _chg + 1 ))
+			;;
+		"Only in ${UPPER}"*)
+			# Only in UPPER: name | Only in UPPER/dir: name -> new
+			_rest="${_line#Only in ${UPPER}}"
+			case "${_rest}" in
+				": "*) _p="/${_rest#: }" ;;
+				"/"*) _p="${_rest%%: *}/${_rest#*: }" ;;
+				*) continue ;;
+			esac
+			echo "[N] ${_p}"
+			_new=$(( _new + 1 ))
+			;;
+		"Only in ${BASEDIR}"*)
+			# in base but not upper: deleted via whiteout (already
+			# reported by the whiteout scan) - skip
+			;;
+	esac
+done < "${_tmp}"
+rm -f "${_tmp}"
+
+echo
+echo "[*] drift: ${_new} new, ${_chg} changed, ${_del} deleted"
+echo "[*] base shared RO by all containers; RW layer consumes the container quota (see du above)"
+exit 0
