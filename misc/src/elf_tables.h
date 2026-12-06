@@ -11,6 +11,9 @@ static struct _elf_corres mach_corres[] = {
 	{ EM_386, "x86" },
 	{ EM_AMD64, "x86" },
 	{ EM_ARM, "arm" },
+#ifdef EM_AARCH64
+	{ EM_AARCH64, "arm64" },
+#endif
 	{ EM_MIPS, "mips" },
 	{ EM_PPC, "powerpc" },
 	{ EM_PPC64, "powerpc" },
@@ -34,8 +37,13 @@ static struct _elf_corres endian_corres[] = { { ELFDATA2MSB, "eb" },
 #define E_MIPS_ABI_O32 0x00001000
 #define E_MIPS_ABI_N32 0x00000020
 
+/* Linux <elf.h> already defines NT_VERSION (also 1). */
+#ifndef NT_VERSION
 #define NT_VERSION 1
+#endif
+#ifndef NT_ARCH
 #define NT_ARCH 2
+#endif
 
 #define FALSE 0
 #define TRUE 1

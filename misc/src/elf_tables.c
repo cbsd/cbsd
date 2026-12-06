@@ -2,8 +2,35 @@
 //
 #include <stdio.h>
 #include <sys/param.h>
+#ifdef __linux__
+#include <elf.h>
+#include <stdint.h>
+/* FreeBSD names the x86-64 machine EM_AMD64; ELF gABI calls it EM_X86_64. */
+#ifndef EM_AMD64
+#define EM_AMD64 EM_X86_64
+#endif
+/* Same 12-byte layout as FreeBSD Elf_Note. */
+typedef Elf64_Nhdr Elf_Note;
+static inline uint32_t
+be32dec(const void *pp)
+{
+	const uint8_t *p = pp;
+
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+	    ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+static inline uint32_t
+le32dec(const void *pp)
+{
+	const uint8_t *p = pp;
+
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+#else
 #include <sys/elf_common.h>
 #include <sys/endian.h>
+#endif
 #include <assert.h>
 #include <ctype.h>
 #include <err.h>

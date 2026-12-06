@@ -48,7 +48,9 @@ main(int argc, char **argv)
 			exit(1);
 		}
 
+#ifndef __linux__
 		sin.sin_len = sizeof sin;
+#endif
 		if ((unsigned)hp->h_length > sizeof(sin.sin_addr) ||
 		    hp->h_length < 0) {
 			printf("gethostbyname2: illegal address for %s\r\n",
@@ -60,7 +62,9 @@ main(int argc, char **argv)
 		text_addr4 = inet_ntoa(sin.sin_addr);
 		printf("%s\n", text_addr4);
 	} else {
+#ifndef __linux__
 		sin.sin_len = sizeof sin6;
+#endif
 		if ((unsigned)hp6->h_length > sizeof(sin6.sin6_addr) ||
 		    hp6->h_length < 0) {
 			printf("gethostbyname2: illegal address for %s\r\n",
