@@ -206,11 +206,24 @@ cgroup_net_veth()
 	echo "cbs${_h}h cbs${_h}e"
 }
 
+# cgroup_net_is_bridge <iface>: 0 when iface is a Linux bridge
+cgroup_net_is_bridge()
+{
+	[ -n "${1}" ] && [ -d "/sys/class/net/${1}/bridge" ]
+}
+
+# cgroup_bridge_inet <bridge>: primary global IPv4 as addr/plen
+cgroup_bridge_inet()
+{
+	ip -4 -o addr show dev "$1" scope global 2>/dev/null | ${AWK_CMD} '{ print $4; exit }'
+}
+
 # cgroup_net_exclusive_up <jname> <ip>[/<plen>] <parent> <bgpid>:
-# wired /32 routing setup (no NAT, no bridge): veth pair, host end gets
-# 169.254.1.1 as gateway, /32 route to container IP, proxy_arp on the
-# parent so LAN ARPs for the container IP reach the host. Prints the
-# container-side veth name.
+# veth pair. When parent is a bridge (cbsdbr0), the host end becomes a
+# bridge port, the same role as an epair member: the container is on
+# that L2 network and uses the bridge address as its gateway.
+# Otherwise a point-to-point /32: host end is 169.254.1.1, proxy_arp on
+# the parent. Prints the container-side veth name.
 cgroup_net_exclusive_up()
 {
 	local _jname="$1" _addr="$2" _parent="$3" _bgpid="$4"
@@ -224,6 +237,13 @@ cgroup_net_exclusive_up()
 	# idempotent: leftover from a crashed run
 	ip link del "${_hveth}" 2>/dev/null
 	ip link add "${_hveth}" type veth peer name "${_ceveth}" || return 1
+	if cgroup_net_is_bridge "${_parent}"; then
+		ip link set "${_hveth}" master "${_parent}" || { ip link del "${_hveth}"; return 1; }
+		ip link set "${_hveth}" up || { ip link del "${_hveth}"; return 1; }
+		ip link set "${_ceveth}" netns "${_bgpid}" 2>/dev/null || { ip link del "${_hveth}"; return 1; }
+		echo "${_ceveth}"
+		return 0
+	fi
 	ip addr add 169.254.1.1/32 dev "${_hveth}" 2>/dev/null
 	ip link set "${_hveth}" up || { ip link del "${_hveth}"; return 1; }
 	# move container end into the container netns (unshare wrapper pid)
