@@ -50,7 +50,7 @@ SED = echo sed
 all:	cbsd dump_cpu_topology dump_iscsi_discovery
 
 clean:
-	$(MAKE) -C bin/cbsdsh clean
+	if [ -f bin/cbsdsh/Makefile ]; then $(MAKE) -C bin/cbsdsh clean; fi
 	$(MAKE) -C misc/src/sipcalc clean
 	$(MAKE) -C misc/src/cbsd_md5 clean
 	$(MAKE) -C misc/src/logd clean
@@ -58,7 +58,7 @@ clean:
 	$(RM) -f bin/cbsdsh/.depend* misc/src/*.o $(SIMPLEXMLOBJECT) $(DUMPCPUTOPOLOGYOBJECT) $(DUMPISCSIDISCOVERYOBJECT)
 
 distclean:
-	$(MAKE) -C bin/cbsdsh clean
+	if [ -f bin/cbsdsh/Makefile ]; then $(MAKE) -C bin/cbsdsh clean; fi
 	$(RM) -f bin/cbsdsh/.depend*
 	$(RM) -f misc/chk_arp_byip
 	$(RM) -f misc/cbsdlogctl
@@ -219,16 +219,126 @@ endif
 	$(MAKE) -C misc/src/bsddialog STATIC=1 && $(STRIP) misc/src/bsddialog/utility/bsddialog && mv misc/src/bsddialog/utility/bsddialog misc/bsddialog
 	$(MAKE) -C share/bsdconfig/cbsd
 
+# Runtime files. These directories hold scripts, schemas and configs, not
+# compiler output. bin/misc/sbin/tools are handled below: their scripts are
+# copied, and each program is installed by name.
+CBSD_DIRS = .ssh bhyvectl cgroupctl etc jailctl man modules nodectl qemuctl \
+	rc.d release share subr sudoexec system upgrade vboxctl xenctl
+CBSD_FILES = cbsd.conf securecmd LICENSE ObsoleteFiles
+
+# Built in place: the install path under $(CBSD_HOME) is this relative path.
+CBSD_PROGRAMS = \
+	bin/cbsdsftp \
+	bin/cbsdsftp6 \
+	bin/cbsdssh \
+	bin/cbsdssh6 \
+	bin/cfetch \
+	misc/bsddialog \
+	misc/cbsd_dot \
+	misc/cbsd_fwatch \
+	misc/cbsdlogtail \
+	misc/cbsdtee \
+	misc/conv2human \
+	misc/daemon \
+	misc/daemonize \
+	misc/dump_cpu_topology \
+	misc/dump_iscsi_discovery \
+	misc/efivar \
+	misc/elf_tables \
+	misc/fmagic \
+	misc/getch \
+	misc/getshell \
+	misc/ipv6range \
+	misc/jail_env \
+	misc/jexec_env \
+	misc/merge \
+	misc/mountpoint \
+	misc/pexec \
+	misc/pwcrypt \
+	misc/resolv \
+	misc/sqlcli \
+	misc/updateconf \
+	sbin/netmask \
+	tools/imghelper \
+	tools/nic_info \
+	tools/select_jail
+
+ifneq ($(OSTYPE),Linux)
+CBSD_PROGRAMS += misc/chk_arp_byip
+endif
+
+ifeq ($(filter DragonFly Linux NetBSD,$(OSTYPE)),)
+CBSD_PROGRAMS += \
+	misc/next-vale-port \
+	tools/bridge \
+	tools/racct-bhyve-statsd \
+	tools/racct-hoster-statsd \
+	tools/racct-jail-statsd \
+	tools/vale-ctl
+endif
+
+ifdef WITH_EXPERIMENTAL_CBSDD
+CBSD_PROGRAMS += tools/cbsdd-ng
+endif
+
+# Names the script copy must leave alone. Includes programs that are not
+# built on every OS and programs installed from another source path.
+CBSD_SCRIPT_SKIP = $(notdir $(CBSD_PROGRAMS)) \
+	sipcalc cbsd_md5 cbsdlogd cbsdlogctl \
+	chk_arp_byip next-vale-port x86-cpu-cap \
+	vale-ctl bridge \
+	racct-bhyve-statsd racct-hoster-statsd racct-jail-statsd \
+	cbsdd-ng popcnttest
+
+# $(1) source, relative to the tree
+# $(2) destination, relative to $(CBSD_HOME); defaults to $(1)
+# A checkout that already is $(CBSD_HOME) is not copied onto itself.
+CBSD_INSTALL_ONE = \
+	srcf="$(CURDIR)/$(1)"; \
+	destf="$(DESTDIR)$(CBSD_HOME)/$(if $(2),$(2),$(1))"; \
+	$(MKDIR) -p "$$(dirname "$$destf")"; \
+	if [ "$$(cd "$$(dirname "$$srcf")" && pwd -P)/$$(basename "$$srcf")" != "$$(cd "$$(dirname "$$destf")" && pwd -P)/$$(basename "$$destf")" ]; then \
+		$(INSTALL) $(CBSD_INSTALL_OWNER) -m 555 "$$srcf" "$$destf"; \
+	fi
+
 install:
 	$(MKDIR) -p $(DESTDIR)$(MANDIR)/man8
 	$(INSTALL) -m 644 man/cbsd.8 $(DESTDIR)$(MANDIR)/man8/cbsd.8
-	$(MKDIR) -p $(DESTDIR)$(CBSD_HOME)/misc
-	$(INSTALL) $(CBSD_INSTALL_OWNER) -m 555 misc/src/sipcalc/sipcalc $(DESTDIR)$(CBSD_HOME)/misc/sipcalc
-	$(INSTALL) $(CBSD_INSTALL_OWNER) -m 555 misc/src/cbsd_md5/cbsd_md5 $(DESTDIR)$(CBSD_HOME)/misc/cbsd_md5
-	$(INSTALL) $(CBSD_INSTALL_OWNER) -m 555 misc/src/logd/cbsdlogd $(DESTDIR)$(CBSD_HOME)/misc/cbsdlogd
-	$(INSTALL) $(CBSD_INSTALL_OWNER) -m 555 misc/src/logd/cbsdlogctl $(DESTDIR)$(CBSD_HOME)/misc/cbsdlogctl
-	$(INSTALL) $(CBSD_INSTALL_OWNER) -m 555 misc/bsddialog $(DESTDIR)$(CBSD_HOME)/misc/bsddialog
-	$(MAKE) -C bin/cbsdsh install prefix=$(PREFIX) DESTDIR=$(DESTDIR)
+	$(MKDIR) -p $(DESTDIR)$(PREFIX)/bin
+	$(INSTALL) -m 555 bin/cbsdsh/cbsd $(DESTDIR)$(PREFIX)/bin/cbsd
+	@set -e; \
+	src="$(CURDIR)"; dest="$(DESTDIR)$(CBSD_HOME)"; \
+	same() { [ -d "$$1" ] && [ -d "$$2" ] && [ "$$(cd "$$1" && pwd -P)" = "$$(cd "$$2" && pwd -P)" ]; }; \
+	$(MKDIR) -p "$$dest"; \
+	for d in $(CBSD_DIRS); do \
+		$(MKDIR) -p "$$dest/$$d"; \
+		same "$$src/$$d" "$$dest/$$d" && continue; \
+		cp -RP "$$src/$$d/." "$$dest/$$d/"; \
+	done; \
+	for f in $(CBSD_FILES); do \
+		if [ -f "$$dest/$$f" ] && [ "$$(cd "$$src" && pwd -P)/$$f" = "$$(cd "$$dest" && pwd -P)/$$f" ]; then \
+			continue; \
+		fi; \
+		$(INSTALL) -m 644 "$$src/$$f" "$$dest/$$f"; \
+	done; \
+	skip=" $(CBSD_SCRIPT_SKIP) "; \
+	for d in bin misc sbin tools; do \
+		$(MKDIR) -p "$$dest/$$d"; \
+		same "$$src/$$d" "$$dest/$$d" && continue; \
+		for path in "$$src/$$d"/*; do \
+			[ -e "$$path" ] || continue; \
+			base=$$(basename "$$path"); \
+			case "$$base" in src|cbsdsh) continue ;; esac; \
+			case "$$skip" in *" $$base "*) continue ;; esac; \
+			cp -RP "$$path" "$$dest/$$d/$$base"; \
+		done; \
+	done
+	@$(foreach p,$(CBSD_PROGRAMS),$(call CBSD_INSTALL_ONE,$(p));)
+	@$(call CBSD_INSTALL_ONE,misc/src/sipcalc/sipcalc,misc/sipcalc)
+	@$(call CBSD_INSTALL_ONE,misc/src/cbsd_md5/cbsd_md5,misc/cbsd_md5)
+	@$(call CBSD_INSTALL_ONE,misc/src/logd/cbsdlogd,misc/cbsdlogd)
+	@$(call CBSD_INSTALL_ONE,misc/src/logd/cbsdlogctl,misc/cbsdlogctl)
+	@if [ -f misc/x86-cpu-cap ]; then $(call CBSD_INSTALL_ONE,misc/x86-cpu-cap); fi
 	$(MAKE) -C share/bsdconfig/cbsd install PREFIX=$(PREFIX) DESTDIR=$(DESTDIR)
 
 bump:
