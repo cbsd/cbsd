@@ -15,9 +15,20 @@ MAKE ?= make
 else
 MAKE ?= gmake
 endif
-ENV = /usr/bin/env
 INSTALL = /usr/bin/install
 MKDIR = /bin/mkdir
+# BSD hier keeps man pages in $(PREFIX)/man. Linux (FHS) uses
+# $(PREFIX)/share/man, which is what man(1) actually searches, and that
+# directory is not created by the base system for an arbitrary PREFIX.
+ifeq ($(OSTYPE),Linux)
+MANDIR = $(PREFIX)/share/man
+else
+MANDIR = $(PREFIX)/man
+endif
+# Own installed files by the cbsd account when it exists. GNU install
+# aborts on -o/-g if the account is missing; a Linux build often has
+# not created it yet.
+CBSD_INSTALL_OWNER := $(shell id cbsd >/dev/null 2>&1 && printf '%s' '-o cbsd -g cbsd')
 SIMPLEXMLOBJECT = lib/simplexml/simplexml.o
 SIMPLEXMLHEADER = lib/simplexml/simplexml.h
 DUMPCPUTOPOLOGYOBJECT = misc/src/dump_cpu_topology.o
@@ -144,14 +155,23 @@ endif
 	$(CC) misc/src/sqlcli.c `pkg-config sqlite3 --cflags --libs` -lm -o misc/sqlcli && $(STRIP) misc/sqlcli
 	$(CC) misc/src/cbsdlogtail.c -o misc/cbsdlogtail && $(STRIP) misc/cbsdlogtail
 	$(CC) misc/src/pwcrypt.c -lcrypt -o misc/pwcrypt && $(STRIP) misc/pwcrypt
+# FreeBSD routing socket (sys/sockio.h, net/if_dl.h). On Linux, tools/checkip
+# reads /proc/net/arp and initenv does not build this binary.
+ifneq ($(OSTYPE),Linux)
 	$(CC) misc/src/chk_arp_byip.c -o misc/chk_arp_byip && $(STRIP) misc/chk_arp_byip
+endif
 	$(CC) misc/src/cbsdtee.c -o misc/cbsdtee && $(STRIP) misc/cbsdtee
 	$(CC) misc/src/pexec.c -o misc/pexec && $(STRIP) misc/pexec
 	$(CC) misc/src/elf_tables.c -I/usr/local/include -I/usr/local/include/libelf -L/usr/local/lib -L/usr/pkg/lib -lelf -o misc/elf_tables && $(STRIP) misc/elf_tables
 	$(CC) misc/src/fmagic.c -lmagic -o misc/fmagic && $(STRIP) misc/fmagic
 	$(CC) misc/src/getshell.c -o misc/getshell && $(STRIP) misc/getshell
 	$(CC) misc/src/conv2human.c -I/usr/local/include -L/usr/local/lib -L/usr/pkg/lib -o misc/conv2human && $(STRIP) misc/conv2human
+# kqueue on BSD, inotify on Linux. Same binary name either way.
+ifeq ($(OSTYPE),Linux)
+	$(CC) misc/src/cbsd_lwatch.c -o misc/cbsd_fwatch && $(STRIP) misc/cbsd_fwatch
+else
 	$(CC) misc/src/cbsd_fwatch.c -o misc/cbsd_fwatch && $(STRIP) misc/cbsd_fwatch
+endif
 	$(CC) misc/src/daemonize/daemonize.c misc/src/daemonize/getopt.c -Imisc/src/daemonize -O2 -o misc/daemonize && $(STRIP) misc/daemonize
 	$(CC) misc/src/mountpoint.c -o misc/mountpoint && $(STRIP) misc/mountpoint
 	$(CC) misc/src/updateconf.c -o misc/updateconf && $(STRIP) misc/updateconf
@@ -160,10 +180,14 @@ ifneq ($(filter amd64 i386 x86_64,$(ARCH)),)
 	$(CC) misc/src/x86-cpu-cap.c -o misc/x86-cpu-cap -msse4.2 && $(STRIP) misc/x86-cpu-cap > /dev/null 2>&1 || /usr/bin/true
 endif
 	$(CC) misc/src/cbsd_dot.c -o misc/cbsd_dot && $(STRIP) misc/cbsd_dot
+ifeq ($(OSTYPE),Linux)
+	$(CC) misc/src/daemon.c -lbsd -o misc/daemon && $(STRIP) misc/daemon
+else
 	$(CC) misc/src/daemon.c -lutil -o misc/daemon && $(STRIP) misc/daemon
+endif
 	$(CC) misc/src/resolv.c -o misc/resolv && $(STRIP) misc/resolv
 	$(CC) misc/src/ipv6range.c -o misc/ipv6range && $(STRIP) misc/ipv6range
-ifneq ($(OSTYPE),DragonFly)
+ifeq ($(filter DragonFly Linux NetBSD,$(OSTYPE)),)
 	$(CC) misc/src/next-vale-port.c -o misc/next-vale-port && $(STRIP) misc/next-vale-port
 	$(CC) tools/src/vale-ctl.c -o tools/vale-ctl && $(STRIP) tools/vale-ctl
 	$(CC) tools/src/bridge.c -o tools/bridge && $(STRIP) tools/bridge
@@ -175,7 +199,7 @@ ifdef WITH_INFLUX
 	EXTRAC = ../../bin/cbsdsh/contrib/ini.c -lcurl -DWITH_INFLUX
 endif
 
-ifneq ($(OSTYPE),DragonFly)
+ifeq ($(filter DragonFly Linux NetBSD,$(OSTYPE)),)
 	$(CC) tools/src/racct-jail-statsd.c lib/beanstalk-client/beanstalk.c $(EXTRAC) -lutil -lpthread -lprocstat -ljail -lsqlite3 -I/usr/local/include -Ilib/beanstalk-client -L/usr/local/lib -o tools/racct-jail-statsd && $(STRIP) tools/racct-jail-statsd
 	$(CC) tools/src/racct-bhyve-statsd.c lib/beanstalk-client/beanstalk.c  $(EXTRAC) -lutil -lpthread -lprocstat -ljail -lsqlite3 -I/usr/local/include -Ilib/beanstalk-client -L/usr/local/lib -o tools/racct-bhyve-statsd && $(STRIP) tools/racct-bhyve-statsd
 	$(CC) tools/src/racct-hoster-statsd.c lib/beanstalk-client/beanstalk.c $(EXTRAC) -lutil -lprocstat -ljail -lsqlite3 -lpthread -I/usr/local/include -Ilib/beanstalk-client -L/usr/local/lib -o tools/racct-hoster-statsd && $(STRIP) tools/racct-hoster-statsd
@@ -196,14 +220,16 @@ endif
 	$(MAKE) -C share/bsdconfig/cbsd
 
 install:
-	$(INSTALL) man/cbsd.8 $(DESTDIR)$(PREFIX)/man/man8/cbsd.8
-	$(INSTALL) -o cbsd -g cbsd -m 555 misc/src/sipcalc/sipcalc $(PREFIX)/cbsd/misc/sipcalc
-	$(INSTALL) -o cbsd -g cbsd -m 555 misc/src/cbsd_md5/cbsd_md5 $(PREFIX)/cbsd/misc/cbsd_md5
-	$(INSTALL) -o cbsd -g cbsd -m 555 misc/src/logd/cbsdlogd $(PREFIX)/cbsd/misc/cbsdlogd
-	$(INSTALL) -o cbsd -g cbsd -m 555 misc/src/logd/cbsdlogctl $(PREFIX)/cbsd/misc/cbsdlogctl
-	$(INSTALL) -o cbsd -g cbsd -m 555 misc/src/bsddialog/utility/bsddialog $(PREFIX)/cbsd/misc/bsddialog
-	$(ENV) BINDIR=$(PREFIX)/bin $(MAKE) -C bin/cbsdsh install
-	$(MAKE) -C share/bsdconfig/cbsd install
+	$(MKDIR) -p $(DESTDIR)$(MANDIR)/man8
+	$(INSTALL) -m 644 man/cbsd.8 $(DESTDIR)$(MANDIR)/man8/cbsd.8
+	$(MKDIR) -p $(DESTDIR)$(CBSD_HOME)/misc
+	$(INSTALL) $(CBSD_INSTALL_OWNER) -m 555 misc/src/sipcalc/sipcalc $(DESTDIR)$(CBSD_HOME)/misc/sipcalc
+	$(INSTALL) $(CBSD_INSTALL_OWNER) -m 555 misc/src/cbsd_md5/cbsd_md5 $(DESTDIR)$(CBSD_HOME)/misc/cbsd_md5
+	$(INSTALL) $(CBSD_INSTALL_OWNER) -m 555 misc/src/logd/cbsdlogd $(DESTDIR)$(CBSD_HOME)/misc/cbsdlogd
+	$(INSTALL) $(CBSD_INSTALL_OWNER) -m 555 misc/src/logd/cbsdlogctl $(DESTDIR)$(CBSD_HOME)/misc/cbsdlogctl
+	$(INSTALL) $(CBSD_INSTALL_OWNER) -m 555 misc/bsddialog $(DESTDIR)$(CBSD_HOME)/misc/bsddialog
+	$(MAKE) -C bin/cbsdsh install prefix=$(PREFIX) DESTDIR=$(DESTDIR)
+	$(MAKE) -C share/bsdconfig/cbsd install PREFIX=$(PREFIX) DESTDIR=$(DESTDIR)
 
 bump:
 # check if version has "a" postfix

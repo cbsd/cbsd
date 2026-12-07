@@ -13,7 +13,9 @@
 
 #include <sys/wait.h>
 
+#ifndef __linux__
 #include "namespace.h"
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <paths.h>
@@ -22,17 +24,28 @@
 
 #include <sys/mman.h>
 
-#ifdef __Linux__
+#ifdef __linux__
 #include <bsd/libutil.h>
+#include <bsd/unistd.h>
+#include <grp.h>
+#include <pwd.h>
+#define _open open
+#define _close close
+#define _dup2 dup2
+#define _sigaction sigaction
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+#ifndef DEFFILEMODE
+#define DEFFILEMODE (S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH)
+#endif
 #else
 #include <libutil.h>
-#endif
 #include <login_cap.h>
 #include <pwd.h>
-
 #include <sys/stat.h>
-
 #include "un-namespace.h"
+#endif
 
 #ifdef __DragonFly__
 // sys/mman.h:
@@ -154,14 +167,23 @@ main(int argc, char *argv[])
 
 	memset(buffer, 0, sizeof(buffer));
 
-	for (i = 0; i < argc; i++) {
-		size_t remaining = sizeof(buffer) - strlen(buffer) - 1;
-		if (remaining == 0) break;
-		strncat(buffer, argv[i], remaining);
-		strncat(buffer, " ", 1);
-	}
+	{
+		size_t used = 0;
 
-	buffer[strlen(buffer) - 1] = '\0';
+		for (i = 0; i < argc; i++) {
+			size_t arglen = strlen(argv[i]);
+			int last = (i + 1 == argc);
+			size_t need = arglen + (last ? 0 : 1);
+
+			if (used + need >= sizeof(buffer))
+				break;
+			memcpy(buffer + used, argv[i], arglen);
+			used += arglen;
+			if (!last)
+				buffer[used++] = ' ';
+		}
+		buffer[used] = '\0';
+	}
 
 	nochdir = 1;
 	noclose = 0;
@@ -247,7 +269,9 @@ main(int argc, char *argv[])
 		 * error, madvise(2) will fail only if a process does
 		 * not have superuser privileges.
 		 */
+#ifdef MADV_PROTECT
 		(void)madvise(NULL, 0, MADV_PROTECT);
+#endif
 	restart:
 		/*
 		 * Spawn a child to exec the command, so in the parent
@@ -325,9 +349,21 @@ restrict_process(const char *user)
 		errx(1, "unknown user: %s", user);
 	}
 
+#ifdef __linux__
+	if (setgid(pw->pw_gid) != 0) {
+		err(1, "setgid");
+	}
+	if (initgroups(pw->pw_name, pw->pw_gid) != 0) {
+		err(1, "initgroups");
+	}
+	if (setuid(pw->pw_uid) != 0) {
+		err(1, "setuid");
+	}
+#else
 	if (setusercontext(NULL, pw, pw->pw_uid, LOGIN_SETALL) != 0) {
 		errx(1, "failed to set user environment");
 	}
+#endif
 }
 
 static int
