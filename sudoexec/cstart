@@ -8,8 +8,9 @@ ADDHELP="
 ${H3_COLOR}Description${N0_COLOR}:
 
 Start a Linux cgroup container: create the container cgroup, apply EAV
-tunables to cgroupfs (pass-through, unknown keys are warned and kept),
-boot the rootfs init in pid/mount/uts/ipc namespaces.
+tunables, and hand the rootfs to crun (the OCI runtime). crun execs
+the entrypoint as pid 1 with the image user, working directory and
+environment. Shared-IP containers stay in the host network namespace.
 
 Networking is shared-IP (like a FreeBSD shared-IP jail): the container
 uses the host network stack - lo0 is the host loopback and is always
@@ -18,6 +19,11 @@ aliases on the host interface (auto-detected via default route, or the
 'interface=' from ccreate) and mapped to the hostname in the rootfs
 /etc/hosts. Aliases are removed on cstop when no other running
 container uses them.
+
+vnet=1 gives the container its own netns. jails.interface is the parent
+the host veth joins: a bridge (the bridge must already exist) or, for
+any other interface, a routed /32. 0/auto leaves the parent to the
+route toward ip4_addr.
 
 ${H3_COLOR}Options${N0_COLOR}:
 
@@ -146,9 +152,16 @@ CGSLICE="${CGROOT}/cbsd.slice"
 capture CG cgroup_cg_path "${jname}"
 LOG="${CONTROL}/cgroup.log"
 
-# container init command: exec_start override or systemd
+# container init command: exec_start override or systemd.
+# exec_start is a command line (OCI entrypoint + cmd, or an explicit
+# override), not a shell statement. Older ccreate stored "exec <cmd>";
+# the bootstrap below already execs the line, so that word is a binary
+# name and dash reports "exec: exec: not found".
 if [ -n "${_exec_start}" ] && [ "${_exec_start}" != "0" ]; then
 	INITCMD="${_exec_start}"
+	if [ "${INITCMD%% *}" = "exec" ]; then
+		INITCMD=${INITCMD#exec }
+	fi
 	INITWRAP=1
 else
 	[ ! -x "${_rootfs}/sbin/init" ] && [ ! -x "${_rootfs}/lib/systemd/systemd" ] && \
@@ -156,6 +169,18 @@ else
 		err 1 "cstart: no init in ${_rootfs} (set exec_start?)"
 	INITCMD="/sbin/init"
 	INITWRAP=0
+fi
+# OCI User / WorkingDir, saved by ccreate next to the image config.
+# Applied in the bootstrap after pivot_root (passwd is the container's),
+# the same fields ocijail copies into process.user and process.cwd.
+_oci_user=
+_oci_cwd=
+_oci_v1="${workdir}/jails-system/${jname}/oci/v1.config"
+if [ -s "${_oci_v1}" ] && [ -n "${JQ_CMD}" ]; then
+	capture _oci_user ${JQ_CMD} -r '.User // ""' "${_oci_v1}"
+	capture _oci_cwd ${JQ_CMD} -r '.WorkingDir // ""' "${_oci_v1}"
+	[ "${_oci_user}" = "null" ] && _oci_user=
+	[ "${_oci_cwd}" = "null" ] && _oci_cwd=
 fi
 # fix hostname default (note: sh precedence of || / && - use explicit ifs)
 if [ -z "${_hostname}" ] || [ "${_hostname}" = "0" ]; then
@@ -214,7 +239,8 @@ if [ ${_mod} -eq 1 ]; then
 fi
 
 # networking: shared-IP (aliases in the host netns, default) or
-# exclusive (own netns + veth + routed /32 via EAV net.mode=exclusive)
+# exclusive (own netns + veth). A bridge parent (cbsdbr0) takes the
+# host veth as a port; any other parent is a routed /32.
 capture _netmode cgroup_net_mode "${jname}"
 EXCL_ADDR=
 if [ -n "${_ip4_addr}" ] && [ "${_ip4_addr}" != "0" ]; then
@@ -223,7 +249,15 @@ if [ -n "${_ip4_addr}" ] && [ "${_ip4_addr}" != "0" ]; then
 		# first element is the address, the rest are future port-slots
 		_excl_addr=${_ip4_addr%%,*}
 		cgroup_addr_valid "${_excl_addr}" || err 1 "cstart: invalid ip4_addr: ${_excl_addr}"
-		cbsdsqlro_vars ${CGROUP_DB} "SELECT value FROM ${CGROUP_TABLE} WHERE jname='${jname}' AND key='net.parent'" _iface
+		# jails.interface is the parent, same column as a jail. A set
+		# name wins. 0/auto/empty falls back to net.parent, then to the
+		# interface of the route toward the container IP. No bridge is
+		# created: the named one must already exist.
+		case "${_iface}" in
+			""|0|auto)
+				cbsdsqlro_vars ${CGROUP_DB} "SELECT value FROM ${CGROUP_TABLE} WHERE jname='${jname}' AND key='net.parent'" _iface
+				;;
+		esac
 		capture _iface cgroup_net_iface "${_iface}" "${_excl_addr}"
 		[ -z "${_iface}" ] && err 1 "cstart: no parent interface for exclusive net"
 		ip link show dev "${_iface}" > /dev/null 2>&1 || err 1 "cstart: no such interface: ${_iface}"
@@ -234,6 +268,29 @@ if [ -n "${_ip4_addr}" ] && [ "${_ip4_addr}" != "0" ]; then
 			echo "[*] enabled net.ipv4.ip_forward (was 0)"
 		}
 		EXCL_ADDR="${_excl_addr}"
+		cbsdsqlrw local "UPDATE jails SET interface='${_iface}' WHERE jname='${jname}'"
+		# bridge: gateway is ci_gw4, else the bridge address. A bare
+		# ip4_addr inherits the bridge prefix so that gateway is on-link.
+		# anything else keeps the point-to-point gateway 169.254.1.1.
+		EXCL_GW="169.254.1.1"
+		if cgroup_net_is_bridge "${_iface}"; then
+			cbsdsqlro_vars ${CGROUP_DB} "SELECT value FROM ${CGROUP_TABLE} WHERE jname='${jname}' AND key='ci_gw4'" EXCL_GW
+			case "${EXCL_GW}" in
+				""|0) cbsdsqlro_vars local "SELECT ci_gw4 FROM jails WHERE jname='${jname}'" EXCL_GW ;;
+			esac
+			_baddr=$(cgroup_bridge_inet "${_iface}")
+			case "${EXCL_GW}" in
+				""|0) EXCL_GW="${_baddr%%/*}" ;;
+			esac
+			[ -n "${EXCL_GW}" ] || err 1 "cstart: bridge ${_iface} has no IPv4 gateway"
+			case "${EXCL_ADDR}" in
+				*/*) ;;
+				*)
+					_bplen="${_baddr##*/}"
+					[ -n "${_bplen}" ] && [ "${_bplen}" != "${_baddr}" ] && EXCL_ADDR="${EXCL_ADDR}/${_bplen}"
+					;;
+			esac
+		fi
 		_hosts_new="${EXCL_ADDR%%/*} ${_hostname}
 "
 	else
@@ -331,31 +388,13 @@ for _envfile in "${workdir}/jails-system/${jname}/environment" "${workdir}/jails
 	done < "${_envfile}"
 done
 
-# pre-create mount points expected by the bootstrap (upper layer in
+# pre-create mount points expected by the runtime (upper layer in
 # overlay mode: base has them already, but merged needs the dirs)
 mkdir -p "${CFGDIR}/proc" "${CFGDIR}/sys" "${CFGDIR}/dev" "${CFGDIR}/run" "${CFGDIR}/tmp"
-
-# container env (KEY=VALUE per line) exported for the unshare child;
-# host locale must not leak in (images rarely ship en_US.UTF-8 and
-# locale-sensitive binaries bail out), C.UTF-8 is the safe default
-unset LANG LANGUAGE LC_ALL LC_CTYPE LC_COLLATE LC_NUMERIC LC_TIME LC_MESSAGES
-LANG=C.UTF-8
-# host graphics session must not leak in: the container shares the host
-# netns, so X clients would reach the host X server via the abstract
-# socket and fail on the missing xauth cookie
-unset DISPLAY XAUTHORITY WAYLAND_DISPLAY XDG_RUNTIME_DIR
-if [ -s "${CONTROL}/.cbenv" ]; then
-	set -a
-	. "${CONTROL}/.cbenv"
-	set +a
-fi
-
+# .cbenv is the image environment (KEY=VALUE per line). crun receives
+# it as process.env; it is not sourced into this process, so host and
+# cbsd variables never enter the container.
 : > "${LOG}"
-# container-side veth name is deterministic; stale ready-flag from a
-# crashed run must not fake readiness
-capture _vethpair cgroup_net_veth "${jname}"
-CBVETH=${_vethpair%% *}
-CBCEVETH=${_vethpair##* }
 rm -f "${CONTROL}/.cbnetready"
 
 case "${EXCL_ADDR}" in
@@ -363,17 +402,14 @@ case "${EXCL_ADDR}" in
 	*) EXCL_ADDR="${EXCL_ADDR}/32" ;;
 esac
 
-UNSHAREARGS="--mount --pid --fork --uts --ipc"
-[ "${_netmode}" = "exclusive" ] && UNSHAREARGS="${UNSHAREARGS} --net"
-
 echo "[+] starting ${jname} (rootfs: ${_rootfs}, net: ${_netmode})"
 
 # overlay is mounted on the HOST side: the merged view ( the full
 # base+upper union ) stays reachable from the host under merged/
 # ( and the jails/<jname> symlink ) so regular host tools - cp, mv,
 # rsync, mc - work on the container filesystem transparently, like the
-# FreeBSD nullfs view. The container namespace clones this mount and
-# pivot_roots into the very same overlay instance.
+# FreeBSD nullfs view. crun pivot_roots into that same mount from its
+# own mount namespace.
 MERGED=
 if [ -n "${_basedir}" ]; then
 	MERGED="${UPPER%upper}merged"
@@ -382,159 +418,256 @@ if [ -n "${_basedir}" ]; then
 		overlay "${MERGED}" || err 1 "cstart: overlay mount failed"
 fi
 
-# generate the namespace bootstrap (executed by host /bin/sh BEFORE
-# pivot_root, then the pivot makes the mount namespace root the
-# container rootfs - nsenter -m of any util-linux then lands inside)
-cat > "${CONTROL}/.cbootstrap.sh" << 'BOOTSTRAP'
-#!/bin/sh
-# generated by cbsd cstart, do not edit
-J="$CB_J"          # control dir (upper/work/merged, flags, log)
-CG="$CB_CG"
-# attach ourselves to the container cgroup before any fork: the host
-# side only moves the unshare wrapper, and the --fork child races it
-echo "$$" > "${CG}/cgroup.procs" 2>/dev/null || true
-mount --make-rprivate /
-# container root: overlayfs (RO base + RW layer) or plain bind of the
-# full rootfs (classic mode)
-if [ -n "$CB_BASE" ]; then
-	mkdir -p "$J/upper" "$J/work" "$J/merged"
-	# the overlay is pre-mounted on the host side ( live merged view
-	# for host tools ); mount in this namespace only as a fallback
-	grep -qs " $J/merged overlay" /proc/mounts || \
-		mount -t overlay -o "lowerdir=$CB_BASE,upperdir=$J/upper,workdir=$J/work" \
-		overlay "$J/merged" || {
-		echo "cbootstrap: overlay mount failed"
-		exit 1
-	}
-	M="$J/merged"
+# OCI runtime. The shell used to unshare/pivot/setuid itself; crun does
+# that from config.json ( same role as ocijail on FreeBSD ). CBSD still
+# owns the cgroup, the overlay and the network.
+# CRUN_CMD and SETSID_CMD come from cmd.subr (misc/cmdboot). An empty
+# value means the optional binary was absent when cmdboot last ran.
+[ -n "${CRUN_CMD}" ] || err 1 "cstart: crun not found (OCI runtime)"
+[ -n "${JQ_CMD}" ] || err 1 "cstart: jq not found"
+
+ROOTFS="${MERGED}"
+if [ -z "${ROOTFS}" ]; then
+	ROOTFS="${_rootfs}"
+	# pivot_root needs the root to be a mountpoint
+	mount --bind "${ROOTFS}" "${ROOTFS}" || err 1 "cstart: bind rootfs onto itself failed"
+fi
+
+# image user ( OCI User ). Empty / root stays uid 0, which is what a
+# distro /sbin/init container wants. Names are resolved in the rootfs
+# passwd, the same way ocijail_apply_image_process does.
+_uid=0
+_gid=0
+_home=/root
+_login=root
+if [ -n "${_oci_user}" ] && [ "${_oci_user}" != "0" ] && [ "${_oci_user}" != "root" ]; then
+	case "${_oci_user}" in
+		*[!A-Za-z0-9_.:-]*) err 1 "cstart: refusing image user: ${_oci_user}" ;;
+	esac
+	_login=${_oci_user%%:*}
+	_grp=
+	case "${_oci_user}" in
+		*:*) _grp=${_oci_user#*:} ;;
+	esac
+	[ -r "${ROOTFS}/etc/passwd" ] || err 1 "cstart: no /etc/passwd to resolve user ${_oci_user}"
+	_rec=$(${AWK_CMD:-awk} -F: -v n="${_login}" '$1 == n || $3 == n { print $1, $3, $4, $6; exit }' "${ROOTFS}/etc/passwd")
+	[ -n "${_rec}" ] || err 1 "cstart: image user not in passwd: ${_login}"
+	read -r _login _uid _gid _home << EOF
+${_rec}
+EOF
+	if [ -n "${_grp}" ]; then
+		_gid=$(${AWK_CMD:-awk} -F: -v g="${_grp}" '$1 == g || $3 == g { print $3; exit }' "${ROOTFS}/etc/group")
+		[ -n "${_gid}" ] || err 1 "cstart: image group not found: ${_grp}"
+	fi
+	[ -n "${_home}" ] || _home=/
+fi
+
+_cwd="${_oci_cwd}"
+[ -z "${_cwd}" ] && _cwd=/
+case "${_cwd}" in
+	/*) ;;
+	*) err 1 "cstart: image WorkingDir is not absolute: ${_cwd}" ;;
+esac
+mkdir -p "${ROOTFS}${_cwd}" || err 1 "cstart: cannot create working directory ${_cwd}"
+
+# process.args: the image Entrypoint+Cmd JSON when exec_start is that
+# command ( spaces inside arguments survive ). An explicit exec_start=
+# is a shell command line, split the same way the old bootstrap eval'd it.
+# A leading "exec" is not a program ( older ccreate stored it ).
+_cmd="${INITCMD}"
+if [ "${_cmd%% *}" = "exec" ]; then
+	_cmd=${_cmd#exec }
+fi
+_img_args=
+_img_join=
+if [ -s "${_oci_v1}" ]; then
+	_img_args=$(${JQ_CMD} -c '[ (.Entrypoint // []), (.Cmd // []) ] | add' "${_oci_v1}")
+	_img_join=$(${JQ_CMD} -r '[ (.Entrypoint // []), (.Cmd // []) ] | add | join(" ")' "${_oci_v1}")
+fi
+if [ -n "${_img_args}" ] && [ "${_img_args}" != "[]" ] && { [ -z "${_cmd}" ] || [ "${_cmd}" = "${_img_join}" ]; }; then
+	_args_json=${_img_args}
+elif [ -n "${_cmd}" ]; then
+	_args_json=$(eval "set -- ${_cmd}"; ${JQ_CMD} -nc '$ARGS.positional' --args -- "$@")
 else
-	ROOT="$CB_ROOT"
-	mount --bind "$ROOT" "$ROOT" || {
-		echo "cbootstrap: bind rootfs onto itself failed"
-		exit 1
-	}
-	M="$ROOT"
+	_args_json='["/sbin/init"]'
 fi
-mount --bind /sys "$M/sys" 2>/dev/null
-# /sys read-only (LXC sys:mixed style): container systemd must not
-# re-mount the host cgroup hierarchy; the container cgroup is bound
-# read-write AFTER the RO remount as a submount (allowed, own flags)
-mount -o remount,bind,ro "$M/sys" 2>/dev/null
-mount --bind "$CG" "$M/sys/fs/cgroup" 2>/dev/null
-mount -t tmpfs tmpfs "$M/dev" -o mode=755
-	# NB: rm -f first: mknod fails silently ( EEXIST ) on nodes left
-	# over from older engine versions, and from=host / basejails may
-	# carry stale ones with wrong minors.
-	rm -f "$M/dev/null" "$M/dev/zero" "$M/dev/full" "$M/dev/random" \
-		"$M/dev/urandom"
-	mknod -m 666 "$M/dev/null"    c 1 3 2>/dev/null
-	mknod -m 666 "$M/dev/zero"    c 1 5 2>/dev/null
-	mknod -m 666 "$M/dev/full"    c 1 7 2>/dev/null
-	mknod -m 666 "$M/dev/random"  c 1 8 2>/dev/null
-	mknod -m 666 "$M/dev/urandom" c 1 9 2>/dev/null
-	# /dev/tty: ssh/sudo read their prompts through it ( controlling
-	# terminal ); console and the proc/self/fd family round it out.
-	# This is the runc/LXC autodev default set: null zero full random
-	# urandom tty console ptmx pts shm fd stdin stdout stderr core;
-	# mqueue is mounted for the private IPC namespace. Node exposure
-	# beyond this set ( fuse, net/tun, rtc, kmsg ) is a per-container
-	# policy decision, not a default.
-	# NB: deliberately NO /dev/console ( 5:1 ): for a process without
-	# its own VT it resolves to the HOST system console = the active
-	# VT, so a container systemd would attach its console-getty to the
-	# host's foreground terminal and hijack the graphical session.
-	# Console output goes to the journal instead ( cgroup.log via
-	# stdout ). /dev/tty ( 5:0 ) is safe: it resolves through the
-	# process session, which for interactive clogin sessions is the
-	# caller's own terminal.
-	mknod -m 666 "$M/dev/tty"     c 5 0 2>/dev/null
-	ln -sf /proc/self/fd "$M/dev/fd"
-	ln -sf fd/0 "$M/dev/stdin"
-	ln -sf fd/1 "$M/dev/stdout"
-	ln -sf fd/2 "$M/dev/stderr"
-	ln -sf /proc/sys/kernel/core_pattern "$M/dev/core"
-	mkdir -p "$M/dev/pts" "$M/dev/shm" "$M/dev/mqueue"
-	mount -t mqueue mqueue "$M/dev/mqueue" 2>/dev/null
-mount -t devpts devpts "$M/dev/pts" -o gid=5,mode=620,ptmxmode=000
-ln -sf pts/ptmx "$M/dev/ptmx" 2>/dev/null
-mount -t tmpfs tmpfs "$M/dev/shm" -o mode=1777,nodev,nosuid
-mount -t tmpfs tmpfs "$M/run" -o mode=755,nodev,nosuid
-mkdir -p "$M/run/systemd" "$M/run/lock"
-mount -t tmpfs tmpfs "$M/run/systemd" -o mode=755,nodev,nosuid
-mount -t tmpfs tmpfs "$M/run/lock" -o mode=1777,nodev,nosuid,noexec
-mount -t tmpfs tmpfs "$M/tmp" -o mode=1777,nodev,nosuid
-# /proc mounted BEFORE pivot_root stays visible at /proc after it
-mount -t proc proc "$M/proc"
-# exclusive netns: bring up own loopback, wait for host-side veth wiring
-# (.cbnetready flag), then configure eth0 with the routed /32
-if [ "$CB_NETMODE" = "exclusive" ]; then
-	ip link set lo up
-	n=0
-	while [ ! -f "$J/.cbnetready" ] && [ "$n" -lt 50 ]; do
-		sleep 0.1
-		n=$(( n + 1 ))
-	done
-	ip link set "$CB_VETH" name eth0
-	ip addr add "$CB_CBIP" dev eth0
-	ip link set eth0 up
-	ip route add default via 169.254.1.1 dev eth0 onlink
-	rm -f "$J/.cbnetready"
+[ -n "${_args_json}" ] || err 1 "cstart: empty process args"
+
+# process.env: defaults, then .cbenv ( last key wins ), then the image
+# user's HOME/USER when the file did not set them. No host environment.
+mkdir -p "${CONTROL}/bundle" "${CONTROL}/crun"
+_envfile="${CONTROL}/bundle/env.txt"
+{
+	echo 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+	echo 'LANG=C.UTF-8'
+	echo 'container=cgroup'
+	if [ -s "${CONTROL}/.cbenv" ]; then
+		while IFS= read -r _line; do
+			case "${_line}" in
+				""|\#*) continue ;;
+			esac
+			_ekey=${_line%%=*}
+			_eval=${_line#*=}
+			case "${_eval}" in
+				\"*\") _eval=${_eval#\"}; _eval=${_eval%\"} ;;
+				\'*) _eval=${_eval#\'}; _eval=${_eval%\'} ;;
+			esac
+			printf '%s=%s\n' "${_ekey}" "${_eval}"
+		done < "${CONTROL}/.cbenv"
+	fi
+} > "${_envfile}"
+if [ "${_uid}" != "0" ]; then
+	grep -q '^USER=' "${_envfile}" || echo "USER=${_login}" >> "${_envfile}"
+	grep -q '^LOGNAME=' "${_envfile}" || echo "LOGNAME=${_login}" >> "${_envfile}"
+	grep -q '^HOME=' "${_envfile}" || echo "HOME=${_home}" >> "${_envfile}"
 fi
-hostname "$CB_HOSTNAME" 2>/dev/null
-export container=cgroup
-# pivot_root: make the mount namespace root the container rootfs
-# (chroot would leave the ns root at the host /, breaking nsenter -m)
-cd "$M"
-mkdir -p old_root
-pivot_root . old_root || {
-	echo "cbootstrap: pivot_root failed"
-	exit 1
-}
-umount -l /old_root 2>/dev/null
-if [ "$CB_INITWRAP" = "1" ]; then
-	# NB: plain `sh -c "$CB_INITCMD"` is NOT enough here: dash forks
-	# even for a simple `sh -c 'cmd'` when the shell has a controlling
-	# terminal, and cstart runs under sudo which allocates a pty
-	# ( use_pty, on by default ). The init then lands as a CHILD of
-	# the pidns PID1 instead of PID1 itself and systemd refuses to
-	# run: "Explicit --user argument required to run as user manager."
-	# ( older releases, via the sysvinit-compat telinit path:
-	# "init: required argument missing." ). The exec builtin always
-	# replaces the process: parse INITCMD as shell code ( same
-	# semantics as sh -c ), then exec it directly.
-	eval "exec $CB_INITCMD"
+_env_json=$(${JQ_CMD} -Rsc 'split("\n") | map(select(length > 0)) | reduce .[] as $i ({}; .[$i[0:index("=")]] = $i[(index("=") + 1):]) | to_entries | map("\(.key)=\(.value)")' < "${_envfile}")
+
+# uid 0 is a jail (/sbin/init): the old unshare root kept every
+# capability. crun with no capabilities block drops them all, and
+# systemd then fails at GROUP (216) spawning dbus. A non-root OCI
+# user gets the ordinary container set, with an empty effective set
+# so the drop to that uid does not keep them.
+if [ "${_uid}" = "0" ]; then
+	_caplist="CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID CAP_KILL CAP_SETGID CAP_SETUID CAP_SETPCAP CAP_LINUX_IMMUTABLE CAP_NET_BIND_SERVICE CAP_NET_BROADCAST CAP_NET_ADMIN CAP_NET_RAW CAP_IPC_LOCK CAP_IPC_OWNER CAP_SYS_MODULE CAP_SYS_RAWIO CAP_SYS_CHROOT CAP_SYS_PTRACE CAP_SYS_PACCT CAP_SYS_ADMIN CAP_SYS_BOOT CAP_SYS_NICE CAP_SYS_RESOURCE CAP_SYS_TIME CAP_SYS_TTY_CONFIG CAP_MKNOD CAP_LEASE CAP_AUDIT_WRITE CAP_AUDIT_CONTROL CAP_SETFCAP CAP_MAC_OVERRIDE CAP_MAC_ADMIN CAP_SYSLOG CAP_WAKE_ALARM CAP_BLOCK_SUSPEND CAP_AUDIT_READ CAP_PERFMON CAP_BPF CAP_CHECKPOINT_RESTORE"
+	_eff_json=
 else
-	exec "$CB_INITCMD"
+	_caplist="CAP_CHOWN CAP_DAC_OVERRIDE CAP_FSETID CAP_FOWNER CAP_MKNOD CAP_NET_RAW CAP_SETGID CAP_SETUID CAP_SETFCAP CAP_SETPCAP CAP_NET_BIND_SERVICE CAP_SYS_CHROOT CAP_KILL CAP_AUDIT_WRITE"
+	_eff_json='[]'
 fi
-BOOTSTRAP
+_caps_json=$(printf '%s\n' ${_caplist} | ${JQ_CMD} -Rsc 'split("\n") | map(select(length > 0))')
+[ -n "${_eff_json}" ] || _eff_json=${_caps_json}
 
-CB_J="${CONTROL}" CB_ROOT="${_rootfs}" CB_CG="${CG}" CB_HOSTNAME="${_hostname}" CB_INITCMD="${INITCMD}" CB_INITWRAP="${INITWRAP}" \
-	CB_NETMODE="${_netmode}" CB_VETH="${CBCEVETH}" CB_CBIP="${EXCL_ADDR}" CB_BASE="${_basedir}" \
-	unshare ${UNSHAREARGS} -- \
-	env CB_J="${CONTROL}" CB_ROOT="${_rootfs}" CB_CG="${CG}" \
-	CB_HOSTNAME="${_hostname}" CB_INITCMD="${INITCMD}" CB_INITWRAP="${INITWRAP}" \
-	CB_NETMODE="${_netmode}" CB_VETH="${CBCEVETH}" CB_CBIP="${EXCL_ADDR}" CB_BASE="${_basedir}" \
-	sh "${CONTROL}/.cbootstrap.sh" >> "${LOG}" 2>&1 &
+# cgroupsPath is relative to /sys/fs/cgroup. crun puts the container
+# there; CBSD created the directory and applies EAV after start.
+# The cgroup namespace makes that directory look like / inside, so
+# systemd does not create a second cbsd.slice under itself.
+_cgrel=${CG#/sys/fs/cgroup/}
+${JQ_CMD} -n \
+	--arg hostname "${_hostname}" \
+	--arg root "${ROOTFS}" \
+	--arg cwd "${_cwd}" \
+	--arg cg "${_cgrel}" \
+	--arg cgsrc "${CG}" \
+	--arg netmode "${_netmode}" \
+	--argjson uid "${_uid}" \
+	--argjson gid "${_gid}" \
+	--argjson args "${_args_json}" \
+	--argjson env "${_env_json}" \
+	--argjson caps "${_caps_json}" \
+	--argjson eff "${_eff_json}" \
+	'{
+	  ociVersion: "1.0.0",
+	  process: {
+	    terminal: false,
+	    user: {uid: $uid, gid: $gid},
+	    args: $args,
+	    env: $env,
+	    cwd: $cwd,
+	    capabilities: {
+	      bounding: $caps,
+	      effective: $eff,
+	      inheritable: $caps,
+	      permitted: $caps,
+	      ambient: []
+	    }
+	  },
+	  root: {path: $root, readonly: false},
+	  hostname: $hostname,
+	  mounts: [
+	    {destination: "/dev", type: "tmpfs", source: "tmpfs",
+	     options: ["nosuid", "strictatime", "mode=755"]},
+	    {destination: "/dev/pts", type: "devpts", source: "devpts",
+	     options: ["nosuid", "noexec", "newinstance", "ptmxmode=000", "mode=0620", "gid=5"]},
+	    {destination: "/dev/shm", type: "tmpfs", source: "shm",
+	     options: ["nosuid", "noexec", "nodev", "mode=1777"]},
+	    {destination: "/dev/mqueue", type: "mqueue", source: "mqueue",
+	     options: ["nosuid", "noexec", "nodev"]},
+	    {destination: "/sys", type: "sysfs", source: "sysfs",
+	     options: ["nosuid", "noexec", "nodev", "ro"]},
+	    {destination: "/sys/fs/cgroup", type: "bind", source: $cgsrc,
+	     options: ["rbind", "rw"]},
+	    {destination: "/run", type: "tmpfs", source: "tmpfs",
+	     options: ["nosuid", "nodev", "mode=755"]},
+	    {destination: "/run/systemd", type: "tmpfs", source: "tmpfs",
+	     options: ["nosuid", "nodev", "mode=755"]},
+	    {destination: "/run/lock", type: "tmpfs", source: "tmpfs",
+	     options: ["nosuid", "nodev", "noexec", "mode=1777"]},
+	    {destination: "/tmp", type: "tmpfs", source: "tmpfs",
+	     options: ["nosuid", "nodev", "mode=1777"]},
+	    {destination: "/proc", type: "proc", source: "proc"}
+	  ],
+	  linux: {
+	    cgroupsPath: $cg,
+	    devices: [
+	      {path: "/dev/null", type: "c", major: 1, minor: 3, fileMode: 438, uid: 0, gid: 0},
+	      {path: "/dev/zero", type: "c", major: 1, minor: 5, fileMode: 438, uid: 0, gid: 0},
+	      {path: "/dev/full", type: "c", major: 1, minor: 7, fileMode: 438, uid: 0, gid: 0},
+	      {path: "/dev/random", type: "c", major: 1, minor: 8, fileMode: 438, uid: 0, gid: 0},
+	      {path: "/dev/urandom", type: "c", major: 1, minor: 9, fileMode: 438, uid: 0, gid: 0},
+	      {path: "/dev/tty", type: "c", major: 5, minor: 0, fileMode: 438, uid: 0, gid: 0}
+	    ],
+	    namespaces: (
+	      [{type: "pid"}, {type: "ipc"}, {type: "uts"}, {type: "mount"}, {type: "cgroup"}]
+	      + (if $netmode == "exclusive" then [{type: "network"}] else [] end)
+	    )
+	  }
+	}' > "${CONTROL}/bundle/config.json" || err 1 "cstart: cannot write crun config"
+# no /dev/console ( 5:1 ): without its own VT it is the host's active
+# console, and a container getty would attach to the host session.
 
-_bgpid=$!
-# the unshare wrapper and all its children inherit the container cgroup
-echo "${_bgpid}" > "${CG}/cgroup.procs" 2>/dev/null || err 1 "cstart: cannot attach pid ${_bgpid} to ${CG}"
+${CRUN_CMD} --root "${CONTROL}/crun" --cgroup-manager=cgroupfs delete --force "${jname}" > /dev/null 2>&1 || true
 
-# exclusive: create the host-side veth end in the container netns,
-# add the /32 route and proxy_arp, then unblock the bootstrap
 if [ "${_netmode}" = "exclusive" ]; then
-	capture _cename cgroup_net_exclusive_up "${jname}" "${EXCL_ADDR}" "${_iface}" "${_bgpid}" || \
+	# create stops before the user process, with the netns already
+	# alive, so the veth can be moved in and addressed first.
+	${CRUN_CMD} --root "${CONTROL}/crun" --cgroup-manager=cgroupfs \
+		create --bundle "${CONTROL}/bundle" --pid-file "${CONTROL}/crun.pid" "${jname}" \
+		>> "${LOG}" 2>&1 || err 1 "cstart: crun create failed, see ${LOG}"
+	_crunpid=$(cat "${CONTROL}/crun.pid")
+	capture _cename cgroup_net_exclusive_up "${jname}" "${EXCL_ADDR}" "${_iface}" "${_crunpid}" || \
 		err 1 "cstart: cannot wire exclusive network (see ip link / dmesg)"
-	: > "${CONTROL}/.cbnetready"
+	nsenter -t "${_crunpid}" -n ip link set lo up || err 1 "cstart: cannot configure container netns"
+	nsenter -t "${_crunpid}" -n ip link set "${_cename}" name eth0 || err 1 "cstart: cannot rename container veth"
+	nsenter -t "${_crunpid}" -n ip addr add "${EXCL_ADDR}" dev eth0 || err 1 "cstart: cannot address eth0"
+	nsenter -t "${_crunpid}" -n ip link set eth0 up || err 1 "cstart: cannot bring eth0 up"
+	if [ "${EXCL_GW}" = "169.254.1.1" ]; then
+		nsenter -t "${_crunpid}" -n ip route add default via 169.254.1.1 dev eth0 onlink || \
+			err 1 "cstart: cannot set container default route"
+	else
+		nsenter -t "${_crunpid}" -n ip route add default via "${EXCL_GW}" dev eth0 || \
+			err 1 "cstart: cannot set container default route via ${EXCL_GW}"
+	fi
+	${CRUN_CMD} --root "${CONTROL}/crun" --cgroup-manager=cgroupfs start "${jname}" \
+		>> "${LOG}" 2>&1 || err 1 "cstart: crun start failed, see ${LOG}"
+else
+	# setsid: cstart's sudo pty must not SIGHUP crun, which is the
+	# process holding the container's stdout ( cgroup.log ).
+	if [ -n "${SETSID_CMD}" ]; then
+		${SETSID_CMD} ${CRUN_CMD} --root "${CONTROL}/crun" --cgroup-manager=cgroupfs \
+			run --bundle "${CONTROL}/bundle" "${jname}" >> "${LOG}" 2>&1 < /dev/null &
+	else
+		${CRUN_CMD} --root "${CONTROL}/crun" --cgroup-manager=cgroupfs \
+			run --bundle "${CONTROL}/bundle" "${jname}" >> "${LOG}" 2>&1 < /dev/null &
+	fi
 fi
+
+# crun creates/joins the cgroup; EAV writes below must land after that
+_n=0
+while [ ${_n} -lt 50 ]; do
+	_p=$(cat "${CG}/cgroup.procs" 2>/dev/null || true)
+	[ -n "${_p}" ] && break
+	sleep 0.1
+	_n=$(( _n + 1 ))
+done
 
 # apply EAV tunables (pass-through: unknown keys are stored but only
 # written when a matching cgroupfs file exists)
 cbsdsqlro ${CGROUP_DB} "SELECT key,value FROM ${CGROUP_TABLE} WHERE jname='${jname}' AND key!='env'" | while IFS='|' read _key _val; do
 	[ -z "${_key}" ] && continue
 	# engine keys, not cgroupfs files (net.mode, net.parent, base,
-	# exec_start, ...)
-	case "${_key}" in net.*|base|exec_start) continue ;; esac
+	# exec_start, runasap, ...)
+	case "${_key}" in net.*|base|exec_start|runasap) continue ;; esac
 	if [ -f "${CG}/${_key}" ]; then
 		capture _fsval carg_bytes "${_val}"
 		printf "%s" "${_fsval}" > "${CG}/${_key}" 2>/dev/null || echo "[!] apply failed: ${_key}=${_fsval}" >> "${LOG}"
