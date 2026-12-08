@@ -25,6 +25,9 @@ the host veth joins: a bridge (the bridge must already exist) or, for
 any other interface, a routed /32. 0/auto leaves the parent to the
 route toward ip4_addr.
 
+syslog=1 (jails.syslog) sends the container console to cbsdlog and
+bind-mounts that socket on /dev/log. cbsd logs and cbsd console read it.
+
 ${H3_COLOR}Options${N0_COLOR}:
 
  ${N2_COLOR}jname=${N0_COLOR} - container name (required).
@@ -100,7 +103,7 @@ fi
 
 [ -z "${jname}" ] && err 1 "cstart: give me jname"
 
-cbsdsqlro_vars local "SELECT jid,path,exec_start,host_hostname,ip4_addr,interface FROM jails WHERE jname='${jname}' AND emulator='cgroup' LIMIT 1" _jid _rootfs _exec_start _hostname _ip4_addr _iface
+cbsdsqlro_vars local "SELECT jid,path,exec_start,host_hostname,ip4_addr,interface,syslog FROM jails WHERE jname='${jname}' AND emulator='cgroup' LIMIT 1" _jid _rootfs _exec_start _hostname _ip4_addr _iface syslog
 [ -z "${_rootfs}" ] && err 1 "cstart: no such cgroup container: ${jname}"
 [ "${_jid}" != "0" ] && err 1 "cstart: ${jname} already running (pid ${_jid})"
 
@@ -415,7 +418,7 @@ if [ -n "${_basedir}" ]; then
 	MERGED="${UPPER%upper}merged"
 	grep -qs " ${MERGED} overlay" /proc/mounts && umount -l "${MERGED}" 2>/dev/null
 	mount -t overlay -o "lowerdir=${_basedir},upperdir=${UPPER},workdir=${UPPER%upper}work" \
-		overlay "${MERGED}" || err 1 "cstart: overlay mount failed"
+		overlay "${MERGED}" >> "${LOG}" 2>&1 || err 1 "cstart: overlay mount failed, see ${LOG}"
 fi
 
 # OCI runtime. The shell used to unshare/pivot/setuid itself; crun does
@@ -430,7 +433,7 @@ ROOTFS="${MERGED}"
 if [ -z "${ROOTFS}" ]; then
 	ROOTFS="${_rootfs}"
 	# pivot_root needs the root to be a mountpoint
-	mount --bind "${ROOTFS}" "${ROOTFS}" || err 1 "cstart: bind rootfs onto itself failed"
+	mount --bind "${ROOTFS}" "${ROOTFS}" >> "${LOG}" 2>&1 || err 1 "cstart: bind rootfs onto itself failed, see ${LOG}"
 fi
 
 # image user ( OCI User ). Empty / root stays uid 0, which is what a
@@ -521,7 +524,9 @@ if [ "${_uid}" != "0" ]; then
 	grep -q '^LOGNAME=' "${_envfile}" || echo "LOGNAME=${_login}" >> "${_envfile}"
 	grep -q '^HOME=' "${_envfile}" || echo "HOME=${_home}" >> "${_envfile}"
 fi
-_env_json=$(${JQ_CMD} -Rsc 'split("\n") | map(select(length > 0)) | reduce .[] as $i ({}; .[$i[0:index("=")]] = $i[(index("=") + 1):]) | to_entries | map("\(.key)=\(.value)")' < "${_envfile}")
+# index() without an input uses the reduce accumulator, not the line,
+# and glues "value=rest-of-line" onto every variable.
+_env_json=$(${JQ_CMD} -Rsc 'split("\n") | map(select(length > 0)) | reduce .[] as $i ({}; ($i | index("=")) as $n | .[$i[0:$n]] = $i[$n+1:]) | to_entries | map("\(.key)=\(.value)")' < "${_envfile}")
 
 # uid 0 is a jail (/sbin/init): the old unshare root kept every
 # capability. crun with no capabilities block drops them all, and
@@ -542,6 +547,18 @@ _caps_json=$(printf '%s\n' ${_caplist} | ${JQ_CMD} -Rsc 'split("\n") | map(selec
 # there; CBSD created the directory and applies EAV after start.
 # The cgroup namespace makes that directory look like / inside, so
 # systemd does not create a second cbsd.slice under itself.
+# syslog=1: cbsdlogd owns the console (stdout/stderr of crun) and a
+# datagram socket bind-mounted on /dev/log. libc syslog() in the
+# container writes the same ${workdir}/var/log/jails/<jname>.log.
+. ${subrdir}/cbsdlog.subr
+LOGSET=
+_logsock=
+if cbsdlog_active; then
+	${MKDIR_CMD} -p "${CONTROL}/syslog" || err 1 "cstart: cannot create ${CONTROL}/syslog"
+	cbsdlog_run enable "${jname}" "${CONTROL}/syslog"
+	cbsdlog_logset
+	_logsock="${CONTROL}/syslog/log"
+fi
 _cgrel=${CG#/sys/fs/cgroup/}
 ${JQ_CMD} -n \
 	--arg hostname "${_hostname}" \
@@ -550,6 +567,8 @@ ${JQ_CMD} -n \
 	--arg cg "${_cgrel}" \
 	--arg cgsrc "${CG}" \
 	--arg netmode "${_netmode}" \
+	--arg syslog "${syslog:-0}" \
+	--arg logsock "${_logsock}" \
 	--argjson uid "${_uid}" \
 	--argjson gid "${_gid}" \
 	--argjson args "${_args_json}" \
@@ -574,7 +593,7 @@ ${JQ_CMD} -n \
 	  },
 	  root: {path: $root, readonly: false},
 	  hostname: $hostname,
-	  mounts: [
+	  mounts: ([
 	    {destination: "/dev", type: "tmpfs", source: "tmpfs",
 	     options: ["nosuid", "strictatime", "mode=755"]},
 	    {destination: "/dev/pts", type: "devpts", source: "devpts",
@@ -596,7 +615,9 @@ ${JQ_CMD} -n \
 	    {destination: "/tmp", type: "tmpfs", source: "tmpfs",
 	     options: ["nosuid", "nodev", "mode=1777"]},
 	    {destination: "/proc", type: "proc", source: "proc"}
-	  ],
+	  ] + (if $syslog == "1" and ($logsock | length) > 0 then
+	    [{destination: "/dev/log", type: "bind", source: $logsock, options: ["rbind"]}]
+	  else [] end)),
 	  linux: {
 	    cgroupsPath: $cg,
 	    devices: [
@@ -616,34 +637,128 @@ ${JQ_CMD} -n \
 # no /dev/console ( 5:1 ): without its own VT it is the host's active
 # console, and a container getty would attach to the host session.
 
+# Follow while crun starts, so the entrypoint is printed as it is
+# written. --wait covers the open, --timeout stops the follow if the
+# process keeps the console open. Same window as jstart (${parallel}).
+_console_pid=
+_console_rc=1
+if cbsdlog_active && [ "${quiet}" != "1" ]; then
+	printf "${N2_COLOR}"
+	${miscdir}/cbsdlogctl console --follow --wait ${parallel} --timeout ${parallel} "${jname}" &
+	_console_pid=$!
+fi
+
 ${CRUN_CMD} --root "${CONTROL}/crun" --cgroup-manager=cgroupfs delete --force "${jname}" > /dev/null 2>&1 || true
+
+# syslog=1: cbsdlogctl exec holds crun's stdout/stderr. Otherwise they
+# go to cgroup.log. setsid keeps a sudo pty from SIGHUPing that process.
+crun_hold()
+{
+	if [ -n "${LOGSET}" ]; then
+		# POSIXLY_CORRECT: GNU getopt in cbsdlogctl would otherwise
+		# pull crun's --flags in front of the exec command.
+		if [ -n "${SETSID_CMD}" ]; then
+			POSIXLY_CORRECT=1 ${SETSID_CMD} ${LOGSET} ${CRUN_CMD} "$@"
+		else
+			POSIXLY_CORRECT=1 ${LOGSET} ${CRUN_CMD} "$@"
+		fi
+	else
+		${CRUN_CMD} "$@" >> "${LOG}" 2>&1
+	fi
+}
+
+# Drop the live follow started before crun. A later console dump reads
+# the buffer on its own.
+console_follow_stop()
+{
+	if [ -n "${_console_pid}" ]; then
+		kill ${_console_pid} 2>/dev/null || true
+		wait ${_console_pid} 2>/dev/null || true
+		_console_pid=
+		printf "${N0_COLOR}"
+	fi
+}
+
+# A failed exclusive start must drop a half-created container. When
+# syslog=1 the console holder is still waiting on that pid.
+excl_fail()
+{
+	${CRUN_CMD} --root "${CONTROL}/crun" --cgroup-manager=cgroupfs \
+		delete --force "${jname}" >> "${LOG}" 2>&1 || true
+	if [ -n "${_holder}" ]; then
+		kill "${_holder}" 2>/dev/null || true
+	fi
+	console_follow_stop
+	if cbsdlog_active; then
+		${miscdir}/cbsdlogctl console "${jname}" || true
+		cbsdlog_disable
+	fi
+	err 1 "$1"
+}
 
 if [ "${_netmode}" = "exclusive" ]; then
 	# create stops before the user process, with the netns already
 	# alive, so the veth can be moved in and addressed first.
-	${CRUN_CMD} --root "${CONTROL}/crun" --cgroup-manager=cgroupfs \
-		create --bundle "${CONTROL}/bundle" --pid-file "${CONTROL}/crun.pid" "${jname}" \
-		>> "${LOG}" 2>&1 || err 1 "cstart: crun create failed, see ${LOG}"
+	# syslog=1: cbsdlogctl must outlive crun create (create returns
+	# as soon as the process exists). A holder inherits the console
+	# pipe, runs create so the container keeps that stdout, then
+	# waits until pid 1 exits.
+	_holder=
+	rm -f "${CONTROL}/crun.pid"
+	if [ -n "${LOGSET}" ]; then
+		# Not crun_hold: that always inserts crun in front of the command.
+		if [ -n "${SETSID_CMD}" ]; then
+			POSIXLY_CORRECT=1 ${SETSID_CMD} ${LOGSET} /bin/sh -c \
+				"${CRUN_CMD} --root '${CONTROL}/crun' --cgroup-manager=cgroupfs create --bundle '${CONTROL}/bundle' --pid-file '${CONTROL}/crun.pid' '${jname}' || exit 1
+_p=\$(cat '${CONTROL}/crun.pid')
+while kill -0 \"\$_p\" 2>/dev/null; do sleep 1; done" < /dev/null &
+		else
+			POSIXLY_CORRECT=1 ${LOGSET} /bin/sh -c \
+				"${CRUN_CMD} --root '${CONTROL}/crun' --cgroup-manager=cgroupfs create --bundle '${CONTROL}/bundle' --pid-file '${CONTROL}/crun.pid' '${jname}' || exit 1
+_p=\$(cat '${CONTROL}/crun.pid')
+while kill -0 \"\$_p\" 2>/dev/null; do sleep 1; done" < /dev/null &
+		fi
+		_holder=$!
+		_n=0
+		while [ ! -s "${CONTROL}/crun.pid" ] && [ ${_n} -lt 50 ]; do
+			if ! kill -0 "${_holder}" 2>/dev/null; then
+				break
+			fi
+			sleep 0.1
+			_n=$(( _n + 1 ))
+		done
+		if [ ! -s "${CONTROL}/crun.pid" ]; then
+			excl_fail "cstart: crun create failed, see cbsd logs ${jname}"
+		fi
+	else
+		crun_hold --root "${CONTROL}/crun" --cgroup-manager=cgroupfs \
+			create --bundle "${CONTROL}/bundle" --pid-file "${CONTROL}/crun.pid" "${jname}" \
+			|| err 1 "cstart: crun create failed, see ${LOG}"
+	fi
 	_crunpid=$(cat "${CONTROL}/crun.pid")
 	capture _cename cgroup_net_exclusive_up "${jname}" "${EXCL_ADDR}" "${_iface}" "${_crunpid}" || \
-		err 1 "cstart: cannot wire exclusive network (see ip link / dmesg)"
-	nsenter -t "${_crunpid}" -n ip link set lo up || err 1 "cstart: cannot configure container netns"
-	nsenter -t "${_crunpid}" -n ip link set "${_cename}" name eth0 || err 1 "cstart: cannot rename container veth"
-	nsenter -t "${_crunpid}" -n ip addr add "${EXCL_ADDR}" dev eth0 || err 1 "cstart: cannot address eth0"
-	nsenter -t "${_crunpid}" -n ip link set eth0 up || err 1 "cstart: cannot bring eth0 up"
+		excl_fail "cstart: cannot wire exclusive network (see ip link / dmesg)"
+	nsenter -t "${_crunpid}" -n ip link set lo up || excl_fail "cstart: cannot configure container netns"
+	nsenter -t "${_crunpid}" -n ip link set "${_cename}" name eth0 || excl_fail "cstart: cannot rename container veth"
+	nsenter -t "${_crunpid}" -n ip addr add "${EXCL_ADDR}" dev eth0 || excl_fail "cstart: cannot address eth0"
+	nsenter -t "${_crunpid}" -n ip link set eth0 up || excl_fail "cstart: cannot bring eth0 up"
 	if [ "${EXCL_GW}" = "169.254.1.1" ]; then
 		nsenter -t "${_crunpid}" -n ip route add default via 169.254.1.1 dev eth0 onlink || \
-			err 1 "cstart: cannot set container default route"
+			excl_fail "cstart: cannot set container default route"
 	else
 		nsenter -t "${_crunpid}" -n ip route add default via "${EXCL_GW}" dev eth0 || \
-			err 1 "cstart: cannot set container default route via ${EXCL_GW}"
+			excl_fail "cstart: cannot set container default route via ${EXCL_GW}"
 	fi
 	${CRUN_CMD} --root "${CONTROL}/crun" --cgroup-manager=cgroupfs start "${jname}" \
-		>> "${LOG}" 2>&1 || err 1 "cstart: crun start failed, see ${LOG}"
+		>> "${LOG}" 2>&1 || excl_fail "cstart: crun start failed, see ${LOG}"
 else
 	# setsid: cstart's sudo pty must not SIGHUP crun, which is the
-	# process holding the container's stdout ( cgroup.log ).
-	if [ -n "${SETSID_CMD}" ]; then
+	# process holding the container's stdout. crun_hold already
+	# setsid's when the console goes to cbsdlog.
+	if [ -n "${LOGSET}" ]; then
+		crun_hold --root "${CONTROL}/crun" --cgroup-manager=cgroupfs \
+			run --bundle "${CONTROL}/bundle" "${jname}" < /dev/null &
+	elif [ -n "${SETSID_CMD}" ]; then
 		${SETSID_CMD} ${CRUN_CMD} --root "${CONTROL}/crun" --cgroup-manager=cgroupfs \
 			run --bundle "${CONTROL}/bundle" "${jname}" >> "${LOG}" 2>&1 < /dev/null &
 	else
@@ -696,13 +811,34 @@ for _p in ${_procs}; do
 	_n=$(( _n + 1 ))
 done
 if [ -z "${_pid}" ]; then
-	echo "[!] ${jname} did not start, see ${LOG}"
+	console_follow_stop
+	if cbsdlog_active; then
+		${miscdir}/cbsdlogctl console "${jname}" || true
+		cbsdlog_disable
+		echo "[!] ${jname} did not start, see cbsd logs ${jname}"
+	else
+		echo "[!] ${jname} did not start, see ${LOG}"
+	fi
 	cbsdsqlrw local "UPDATE jails SET status=0,jid=0 WHERE jname='${jname}'"
 	exit 1
 fi
 
 cbsdsqlrw local "UPDATE jails SET jid='${_pid}',status=1,state_time=datetime('now','localtime') WHERE jname='${jname}'"
-echo "[+] ${jname} started, init pid ${_pid}, log: ${LOG}"
+if [ -n "${_console_pid}" ]; then
+	wait ${_console_pid}
+	_console_rc=$?
+	_console_pid=
+	printf "${N0_COLOR}"
+fi
+# --wait expired before the console opened. The process is up now.
+if cbsdlog_active && [ "${quiet}" != "1" ] && [ ${_console_rc} -ne 0 ]; then
+	${miscdir}/cbsdlogctl console --follow --timeout ${parallel} "${jname}" || true
+fi
+if cbsdlog_active; then
+	echo "[+] ${jname} started, init pid ${_pid}"
+else
+	echo "[+] ${jname} started, init pid ${_pid}, log: ${LOG}"
+fi
 
 gettime end_time
 diff_time=$(( end_time - st_time ))
