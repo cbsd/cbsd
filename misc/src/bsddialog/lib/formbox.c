@@ -94,7 +94,8 @@ build_privateform(struct bsddialog_conf*conf, unsigned int nitems,
 {
 	bool insecurecursor;
 	int mbchsize;
-	unsigned int i, j, itemybeg, itemxbeg, tmp;
+	unsigned int i, j, tmp;
+	unsigned int itemybeg = 0, itemxbeg = 0;
 	wchar_t *winit;
 	struct privateitem *item;
 
@@ -343,8 +344,9 @@ static char* alloc_wstomb(wchar_t *wstr)
 	nbytes = MB_LEN_MAX; /* to ensure a null terminated string */
 	len = wcslen(wstr);
 	for (i = 0; i < len; i++) {
-		wctomb(mbch, wstr[i]);
-		nbytes += mblen(mbch, MB_LEN_MAX);
+		int n = wctomb(mbch, wstr[i]);
+		if (n > 0)
+			nbytes += n;
 	}
 	if ((mbstr = malloc(nbytes)) == NULL)
 		return (NULL);

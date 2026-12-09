@@ -45,10 +45,25 @@ Manjaro:
 pacman -S sudo bridge-utils net-tools ovmf psmisc make pkg-config pax rsync sharutils libssh2 libelf libbsd qemu-system-x86 tmux dialog sqlite3 curl file xorriso cpio bind gnu-netcat git yay
 ```
 
-2) Add 'cbsd' user and install 'cbsd' package:
+2) Install the package.
 
-:bangbang: | :warning: Please note! Linux is an experimental platform for CBSD. For this reason, CBSD is installed via tarball. The official package will be available after a period of testing.
-:---: | :---
+From a git checkout, build the `.deb` (dependencies are the `Build-Depends` in `debian/control`):
+
+```
+dpkg-buildpackage -us -uc -b
+sudo apt install ../cbsd_*.deb
+```
+
+The package creates the `cbsd` user and installs systemd units, but does not start them. `cbsd initenv` writes `/etc/default/cbsd` and can enable `cbsdd` at boot — that is the Ubuntu counterpart of `cbsdd_enable="YES"` in `/etc/rc.conf`.
+
+```
+systemctl enable --now cbsdd
+systemctl status cbsdd
+```
+
+`cbsdlogd` and `cbsdrsyncd` are installed and left disabled, matching their rc.d defaults. See `share/examples/systemd/README.md`.
+
+The published tarball is still the other way to install:
 
 ```
 useradd cbsd
