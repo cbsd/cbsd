@@ -12,18 +12,21 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 
+#include <dirent.h>
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
 #include <limits.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/wait.h>
 
 #include "cbsdlog.h"
 
@@ -160,14 +163,11 @@ log_path(const char *jail, char *path, size_t pathlen)
 }
 
 static void
-write_jail_conf(const char *jail, const char *logfile)
+write_if_missing(const char *path, const char *text)
 {
-	char path[PATH_MAX];
 	struct stat st;
 	FILE *fp;
 
-	if (jail_conf_path(jail, path, sizeof(path)) < 0)
-		errx(1, "config path is too long");
 	if (stat(path, &st) == 0)
 		return;
 	if (errno != ENOENT)
@@ -175,13 +175,327 @@ write_jail_conf(const char *jail, const char *logfile)
 	fp = fopen(path, "w");
 	if (fp == NULL)
 		err(1, "fopen %s", path);
-	if (fprintf(fp, "+%s\n*.*\t%s\n", jail, logfile) < 0) {
+	if (fputs(text, fp) < 0) {
 		fclose(fp);
 		err(1, "write %s", path);
 	}
 	if (fclose(fp) != 0)
 		err(1, "fclose %s", path);
 }
+
+static void
+write_jail_conf(const char *jail, const char *logfile)
+{
+	char path[PATH_MAX];
+	char text[PATH_MAX + 64];
+
+	if (jail_conf_path(jail, path, sizeof(path)) < 0)
+		errx(1, "config path is too long");
+	if (snprintf(text, sizeof(text), "+%s\n*.*\t%s\n", jail, logfile) >=
+	    (int)sizeof(text))
+		errx(1, "config text is too long");
+	write_if_missing(path, text);
+}
+
+#ifdef __linux__
+/* workdir from ${workdir}/etc/cbsdlog.d, which is snipdir. */
+static int
+linux_workdir(char *dst, size_t dstlen)
+{
+	static const char suf[] = "/etc/cbsdlog.d";
+	size_t n, s;
+
+	if (snipdir == NULL)
+		return (-1);
+	n = strlen(snipdir);
+	s = sizeof(suf) - 1;
+	if (n < s || strcmp(snipdir + (n - s), suf) != 0)
+		return (-1);
+	n -= s;
+	if (n == 0 || n >= dstlen)
+		return (-1);
+	memcpy(dst, snipdir, n);
+	dst[n] = '\0';
+	return (0);
+}
+
+static void
+chown_syslog(const char *path)
+{
+	struct passwd *pw;
+
+	pw = getpwnam("syslog");
+	if (pw == NULL)
+		return;
+	if (chown(path, pw->pw_uid, pw->pw_gid) < 0)
+		warn("chown %s", path);
+}
+
+static void
+write_rsyslog_jail(const char *jail, const char *logfile)
+{
+	char wd[PATH_MAX];
+	char dir[PATH_MAX];
+	char path[PATH_MAX];
+	char text[PATH_MAX * 2];
+
+	if (linux_workdir(wd, sizeof(wd)) < 0)
+		return;
+	if (snprintf(dir, sizeof(dir), "%s/etc/rsyslog.d", wd) >= (int)sizeof(dir))
+		errx(1, "rsyslog dir is too long");
+	if (ensure_dir(dir) < 0)
+		err(1, "mkdir %s", dir);
+	if (snprintf(path, sizeof(path), "%s/%s.conf", dir, jail) >= (int)sizeof(path))
+		errx(1, "rsyslog snippet is too long");
+	if (snprintf(text, sizeof(text),
+	    "if ($hostname == \"%s\") then {\n"
+	    "\taction(type=\"omfile\" file=\"%s\")\n"
+	    "}\n", jail, logfile) >= (int)sizeof(text))
+		errx(1, "rsyslog snippet is too long");
+	write_if_missing(path, text);
+}
+
+static void
+write_apparmor_local(const char *wd)
+{
+	static const char path[] = "/etc/apparmor.d/local/usr.sbin.rsyslogd";
+	static const char begin[] = "# BEGIN cbsdlog\n";
+	static const char end[] = "# END cbsdlog\n";
+	char block[2048];
+	char old[8192];
+	char neu[16384];
+	FILE *fp;
+	char *b, *e;
+	size_t n = 0;
+	int blen;
+
+	if (access("/etc/apparmor.d/local", W_OK) != 0)
+		return;
+	blen = snprintf(block, sizeof(block),
+	    "%s"
+	    "# cbsdlogctl: socket and per-jail logs for rsyslog.\n"
+	    "%s/var/run/rsyslog/ rw,\n"
+	    "%s/var/run/rsyslog/** rwl,\n"
+	    "%s/var/log/jails/ rw,\n"
+	    "%s/var/log/jails/** rw,\n"
+	    "%s/etc/rsyslog.d/ r,\n"
+	    "%s/etc/rsyslog.d/** r,\n"
+	    "%s",
+	    begin, wd, wd, wd, wd, wd, wd, end);
+	if (blen < 0 || (size_t)blen >= sizeof(block))
+		errx(1, "apparmor block is too long");
+	fp = fopen(path, "r");
+	if (fp != NULL) {
+		n = fread(old, 1, sizeof(old) - 1, fp);
+		if (ferror(fp))
+			err(1, "read %s", path);
+		fclose(fp);
+	}
+	old[n] = '\0';
+	b = strstr(old, begin);
+	e = strstr(old, end);
+	if (b != NULL && e != NULL && e >= b) {
+		e += sizeof(end) - 1;
+		if ((size_t)(b - old) + (size_t)blen + strlen(e) >= sizeof(neu))
+			errx(1, "apparmor local file is too large");
+		memcpy(neu, old, (size_t)(b - old));
+		memcpy(neu + (b - old), block, (size_t)blen);
+		memcpy(neu + (b - old) + blen, e, strlen(e) + 1);
+	} else {
+		if (n + (size_t)blen >= sizeof(neu))
+			errx(1, "apparmor local file is too large");
+		memcpy(neu, old, n);
+		memcpy(neu + n, block, (size_t)blen);
+		neu[n + (size_t)blen] = '\0';
+	}
+	fp = fopen(path, "w");
+	if (fp == NULL) {
+		warn("fopen %s", path);
+		return;
+	}
+	if (fputs(neu, fp) < 0) {
+		fclose(fp);
+		err(1, "write %s", path);
+	}
+	if (fclose(fp) != 0)
+		err(1, "fclose %s", path);
+}
+
+static int
+run_cmd(const char *path, char *const argv[])
+{
+	pid_t pid, w;
+	int st;
+
+	pid = fork();
+	if (pid < 0)
+		return (-1);
+	if (pid == 0) {
+		execv(path, argv);
+		_exit(127);
+	}
+	do {
+		w = waitpid(pid, &st, 0);
+	} while (w < 0 && errno == EINTR);
+	if (w < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+		return (-1);
+	return (0);
+}
+
+static void
+reload_apparmor(const char *wd)
+{
+	char *argv[] = {
+		"apparmor_parser", "-r", "/etc/apparmor.d/usr.sbin.rsyslogd", NULL
+	};
+
+	write_apparmor_local(wd);
+	if (access("/usr/sbin/apparmor_parser", X_OK) == 0) {
+		if (run_cmd("/usr/sbin/apparmor_parser", argv) != 0)
+			warnx("apparmor reload failed; rsyslog may not open %s", wd);
+		return;
+	}
+	if (access("/sbin/apparmor_parser", X_OK) == 0 &&
+	    run_cmd("/sbin/apparmor_parser", argv) != 0)
+		warnx("apparmor reload failed; rsyslog may not open %s", wd);
+}
+
+static void
+write_rsyslog_dropin(const char *wd)
+{
+	char path[] = "/etc/rsyslog.d/cbsd.conf";
+	char sock[PATH_MAX];
+	FILE *fp;
+
+	if (snprintf(sock, sizeof(sock), "%s/%s", wd, CBSDLOG_REL_SYSLOG) >=
+	    (int)sizeof(sock))
+		errx(1, "socket path is too long");
+	fp = fopen(path, "w");
+	if (fp == NULL)
+		err(1, "fopen %s", path);
+	if (fprintf(fp,
+	    "# Generated by cbsdlogctl. Per-jail rules live in %s/etc/rsyslog.d/.\n"
+	    "ruleset(name=\"cbsdlog\") {\n"
+	    "\tinclude(file=\"%s/etc/rsyslog.d/*.conf\" mode=\"optional\")\n"
+	    "\tstop\n"
+	    "}\n"
+	    "\n"
+	    "input(type=\"imuxsock\"\n"
+	    "      socket=\"%s\"\n"
+	    "      createPath=\"on\"\n"
+	    "      unlink=\"on\"\n"
+	    "      useSpecialParser=\"off\"\n"
+	    "      parseHostname=\"on\"\n"
+	    "      ruleset=\"cbsdlog\")\n",
+	    wd, wd, sock) < 0) {
+		fclose(fp);
+		err(1, "write %s", path);
+	}
+	if (fclose(fp) != 0)
+		err(1, "fclose %s", path);
+}
+
+static pid_t
+rsyslog_pid(void)
+{
+	DIR *d;
+	struct dirent *de;
+	pid_t found = 0;
+
+	d = opendir("/proc");
+	if (d == NULL)
+		return (0);
+	while ((de = readdir(d)) != NULL) {
+		char path[64];
+		char comm[32];
+		FILE *fp;
+
+		if (de->d_name[0] < '1' || de->d_name[0] > '9')
+			continue;
+		if (snprintf(path, sizeof(path), "/proc/%s/comm", de->d_name) >=
+		    (int)sizeof(path))
+			continue;
+		fp = fopen(path, "r");
+		if (fp == NULL)
+			continue;
+		if (fgets(comm, sizeof(comm), fp) != NULL &&
+		    strncmp(comm, "rsyslogd", 8) == 0 &&
+		    (comm[8] == '\n' || comm[8] == '\0'))
+			found = (pid_t)atoi(de->d_name);
+		fclose(fp);
+	}
+	closedir(d);
+	return (found);
+}
+
+static int
+rsyslog_restart(void)
+{
+	char *argv[] = { "systemctl", "restart", "rsyslog", NULL };
+
+	if (access("/usr/bin/systemctl", X_OK) == 0)
+		return (run_cmd("/usr/bin/systemctl", argv));
+	if (access("/bin/systemctl", X_OK) == 0)
+		return (run_cmd("/bin/systemctl", argv));
+	return (-1);
+}
+
+static int
+hup_rsyslog(void)
+{
+	char wd[PATH_MAX];
+	char dir[PATH_MAX];
+	struct stat st;
+	pid_t pid;
+
+	if (linux_workdir(wd, sizeof(wd)) < 0)
+		return (-1);
+	if (snprintf(dir, sizeof(dir), "%s/var/run/rsyslog", wd) >= (int)sizeof(dir))
+		return (-1);
+	if (ensure_dir(dir) < 0)
+		warn("mkdir %s", dir);
+	else {
+		chown_syslog(dir);
+		if (chmod(dir, 0755) < 0)
+			warn("chmod %s", dir);
+	}
+	/* /usr/jails/var is 0770. rsyslog drops to the syslog user and then
+	 * cannot walk it, so the jail log open fails with EACCES. Other-execute
+	 * lets it traverse without listing the directory. */
+	if (snprintf(dir, sizeof(dir), "%s/var", wd) >= (int)sizeof(dir))
+		return (-1);
+	if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode) &&
+	    (st.st_mode & S_IXOTH) == 0) {
+		if (chmod(dir, st.st_mode | S_IXOTH) < 0)
+			warn("chmod %s", dir);
+	}
+	reload_apparmor(wd);
+	write_rsyslog_dropin(wd);
+	if (rsyslog_restart() == 0)
+		return (0);
+	pid = rsyslog_pid();
+	if (pid > 0 && kill(pid, SIGHUP) == 0) {
+		warnx("could not restart rsyslog; new jail rules need a restart");
+		return (0);
+	}
+	return (-1);
+}
+
+static void
+unlink_rsyslog_jail(const char *jail)
+{
+	char wd[PATH_MAX];
+	char path[PATH_MAX];
+
+	if (linux_workdir(wd, sizeof(wd)) < 0)
+		return;
+	if (snprintf(path, sizeof(path), "%s/etc/rsyslog.d/%s.conf", wd, jail) >=
+	    (int)sizeof(path))
+		errx(1, "rsyslog snippet is too long");
+	if (unlink(path) < 0 && errno != ENOENT)
+		err(1, "unlink %s", path);
+}
+#endif
 
 static void
 touch_log(const char *path)
@@ -197,6 +511,11 @@ touch_log(const char *path)
 static void
 hup_syslogd(void)
 {
+#ifdef __linux__
+	if (hup_rsyslog() == 0)
+		return;
+	warnx("rsyslogd is not running; jail log was not loaded");
+#else
 	FILE *fp;
 	long pid;
 
@@ -217,6 +536,7 @@ hup_syslogd(void)
 		}
 		err(1, "kill %ld", pid);
 	}
+#endif
 }
 
 static int
@@ -264,7 +584,13 @@ cmd_create(const char *jail)
 	if (log_path(jail, logfile, sizeof(logfile)) < 0)
 		errx(1, "log path is too long");
 	write_jail_conf(jail, logfile);
+#ifdef __linux__
+	write_rsyslog_jail(jail, logfile);
+#endif
 	touch_log(logfile);
+#ifdef __linux__
+	chown_syslog(logfile);
+#endif
 	hup_syslogd();
 	return (0);
 }
@@ -280,6 +606,9 @@ cmd_destroy(const char *jail)
 		errx(1, "config path is too long");
 	if (unlink(path) < 0 && errno != ENOENT)
 		err(1, "unlink %s", path);
+#ifdef __linux__
+	unlink_rsyslog_jail(jail);
+#endif
 	hup_syslogd();
 	return (0);
 }
@@ -742,7 +1071,9 @@ main(int argc, char **argv)
 	int ch;
 
 	signal(SIGPIPE, SIG_IGN);
-	while ((ch = getopt(argc, argv, "w:s:p:D:l:")) != -1) {
+	/* Leading '+' keeps GNU getopt from permuting flags that belong
+	 * to the command after "exec <jail> --". */
+	while ((ch = getopt(argc, argv, "+w:s:p:D:l:")) != -1) {
 		switch (ch) {
 		case 'w':
 			workdir_flag = optarg;

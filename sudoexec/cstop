@@ -80,7 +80,7 @@ fi
 
 [ -z "${jname}" ] && err 1 "cstop: give me jname"
 
-cbsdsqlro_vars local "SELECT jid,path,ip4_addr,interface FROM jails WHERE jname='${jname}' AND emulator='cgroup' LIMIT 1" _jid _rootfs _ip4_addr _iface
+cbsdsqlro_vars local "SELECT jid,path,ip4_addr,interface,syslog FROM jails WHERE jname='${jname}' AND emulator='cgroup' LIMIT 1" _jid _rootfs _ip4_addr _iface syslog
 [ -z "${_rootfs}" ] && err 1 "cstop: no such cgroup container: ${jname}"
 
 capture CG cgroup_cg_path "${jname}"
@@ -90,6 +90,14 @@ if [ "${_jid}" = "0" ]; then
 	# by a SIGKILLed cbsdd ): stop it for real instead of leaking it
 	capture _livep ${FIND_CMD} "${CG}" -name cgroup.procs -exec cat {} \; 2>/dev/null
 	if [ ! -d "${CG}" ] || [ -z "${_livep}" ]; then
+		# a failed start may have registered the console and then exited
+		# before the jails row was marked running
+		if [ -e "${workdir}/jail/${jname}/syslog/log" ]; then
+			. ${subrdir}/cbsdlog.subr
+			# the column may already be 0; the socket is still registered
+			syslog=1
+			cbsdlog_disable
+		fi
 		echo "[*] ${jname} is not running"
 		exit 0
 	fi
@@ -173,6 +181,12 @@ if [ -n "${_ip4_addr}" ] && [ "${_ip4_addr}" != "0" ]; then
 			cgroup_alias_del "${_iface}" "${_a%%/*}"
 		done
 	fi
+fi
+
+if [ "${syslog}" = "1" ] || [ -e "${workdir}/jail/${jname}/syslog/log" ]; then
+	. ${subrdir}/cbsdlog.subr
+	syslog=1
+	cbsdlog_disable
 fi
 
 echo "[+] ${jname} stopped"

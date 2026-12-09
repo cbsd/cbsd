@@ -18,7 +18,16 @@
 /* Paths are relative to the CBSD workdir. */
 #define CBSDLOG_REL_CTL		"var/run/cbsdlogd.ctl"
 #define CBSDLOG_REL_PID		"var/run/cbsdlogd.pid"
+/*
+ * FreeBSD syslogd listens on var/run/jail-syslog.sock (-p). On Linux that
+ * directory is not writable by the rsyslog user and AppArmor would block it,
+ * so rsyslog binds a socket it owns under var/run/rsyslog/.
+ */
+#ifdef __linux__
+#define CBSDLOG_REL_SYSLOG	"var/run/rsyslog/jail-syslog.sock"
+#else
 #define CBSDLOG_REL_SYSLOG	"var/run/jail-syslog.sock"
+#endif
 #define CBSDLOG_REL_SYSLOG_PID	"var/run/jail-syslog.pid"
 #define CBSDLOG_REL_LOG		"var/log/jails"
 
