@@ -346,7 +346,7 @@ ifeq ($(OSTYPE),Linux)
 		unitdir=/lib/systemd/system; \
 	fi; \
 	$(MKDIR) -p $(DESTDIR)$$unitdir $(DESTDIR)/etc/default; \
-	for u in cbsdd cbsdlogd cbsdrsyncd; do \
+	for u in cbsdd cbsdlogd cbsdrsyncd cbsd-jailsyslog; do \
 		$(INSTALL) -m 644 share/examples/systemd/$$u.service $(DESTDIR)$$unitdir/$$u.service; \
 	done; \
 	if [ ! -e $(DESTDIR)/etc/default/cbsd ]; then \

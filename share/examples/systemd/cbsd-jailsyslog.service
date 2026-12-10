@@ -1,0 +1,30 @@
+[Unit]
+Description=CBSD dedicated jail syslogd (rsyslog-based, Linux)
+Documentation=https://github.com/cbsd/cbsd/blob/master/LOGGER.md
+# Linux counterpart of the dedicated syslogd that rc.d/cbsdlogd starts on
+# FreeBSD (/usr/sbin/syslogd -ss -H -f cbsdlog.conf). cbsdlogd forwards jail
+# syslog datagrams to ${cbsd_workdir}/var/run/rsyslog/jail-syslog.sock (see
+# CBSDLOG_REL_SYSLOG in misc/src/logd/cbsdlog.h); an rsyslog instance with a
+# dynafile template (cbsdlogd stamps the jail name into the syslogtag) writes
+# one log per jail: ${cbsd_workdir}/var/log/jails/<jname>.log.
+After=local-fs.target cbsdlogd.service
+
+[Service]
+Type=forking
+EnvironmentFile=-/etc/default/cbsd
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Skip when a native syslogd(8) honoring cbsdlog.conf is available and
+# when rsyslog is not installed.
+ExecCondition=/bin/sh -c '[ ! -x /usr/sbin/syslogd ] && [ -x /usr/sbin/rsyslogd ]'
+# var/run/rsyslog/ is the rsyslog-owned socket directory (AppArmor: a
+# daemon must not bind in var/run/ directly).
+ExecStartPre=/bin/sh -c 'mkdir -p ${cbsd_workdir}/var/run/rsyslog && rm -f ${cbsd_workdir}/var/run/jail-syslog.pid ${cbsd_workdir}/var/run/rsyslog/jail-syslog.sock'
+ExecStart=/usr/sbin/rsyslogd -i ${cbsd_workdir}/var/run/jail-syslog.pid -f ${cbsd_workdir}/etc/cbsdlog-rsyslog.conf
+# No PIDFile=: it cannot expand cbsd_workdir from the environment
+# file; systemd finds the main pid by cgroup (rsyslogd writes its
+# own pidfile for rc.d-style management via -i).
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

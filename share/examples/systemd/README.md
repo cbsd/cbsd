@@ -40,3 +40,17 @@ Install paths, from the `.deb` or from `make install` on Linux:
 `initenv` copies a unit into place only when that file is missing, when it
 still contains the old `%%CBSD_WORKDIR%%` placeholder, or when `cbsdd.service`
 has no `Requires=cbsdlogd.service`.
+
+## Jail syslogd on Linux
+
+`rc.d/cbsdlogd` on FreeBSD also starts the dedicated jail syslogd
+(`/usr/sbin/syslogd -ss -H -f cbsdlog.conf`). Linux has no native
+`syslogd` with this config format, so `cbsd-jailsyslog.service` runs an
+rsyslog instance on `${cbsd_workdir}/var/run/jail-syslog.sock` instead
+(`cbsdlog-rsyslog.conf`, one file per jail under
+`${cbsd_workdir}/var/log/jails/`). The unit is installed by `initenv`
+together with `cbsdlogd.service` and skips itself via `ExecCondition=`
+when a native `syslogd` or no rsyslog is present. Inside containers use
+util-linux `logger(1)`: datagrams without an RFC3164/RFC5424 timestamp
+header are dropped by `cbsdlogd` (see `rewrite_syslog` in
+`misc/src/logd/cbsdlogd.c`).

@@ -92,6 +92,8 @@ static char syslog_buf[PATH_MAX];
 static int listen_fd = -1;
 static int pid_fd = -1;
 static int syslog_fd = -1;
+static time_t syslog_warn_last;
+static int foreground;
 static int kq_fd = -1;
 static volatile sig_atomic_t stop;
 
@@ -338,6 +340,24 @@ syslog_send(const char *msg)
 	    (struct sockaddr *)&un, cbsdlog_un_len(&un)) < 0) {
 		close(syslog_fd);
 		syslog_fd = -1;
+		/*
+		 * The dedicated jail syslogd is not listening (on FreeBSD
+		 * it is started by rc.d/cbsdlogd, on Linux by
+		 * cbsd-jailsyslog.service). Jail syslog and console
+		 * datagrams are lost while it is away. This is easy to
+		 * miss: jails keep running, log files just stay empty.
+		 * Warn, but rate-limit to one line per minute.
+		 */
+		if (time(NULL) - syslog_warn_last >= 60) {
+			syslog_warn_last = time(NULL);
+			syslog(LOG_WARNING, "sendto %s failed (%m): jail "
+			    "syslog and console are not being recorded",
+			    syslog_path);
+			if (foreground)
+				fprintf(stderr, "cbsdlogd: sendto %s failed: "
+				    "jail syslog and console are not being "
+				    "recorded\n", syslog_path);
+		}
 	}
 }
 
@@ -1638,7 +1658,6 @@ main(int argc, char **argv)
 {
 	const char *workdir_flag = NULL;
 	const char *wd;
-	int foreground = 0;
 	int ch;
 	int i;
 
