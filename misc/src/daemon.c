@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 
 #include <sys/wait.h>
+#include <sys/time.h>
 
 #ifndef __linux__
 #include "namespace.h"
@@ -54,7 +55,8 @@
 
 static void dummy_sighandler(int /*sig*/);
 static void restrict_process(const char * /*user*/);
-static int wait_child(pid_t pid, sigset_t *mask);
+/* Kept for the disabled restart feature, see the goto restart block in main. */
+static int wait_child(pid_t pid, sigset_t *mask) __unused;
 static void usage(void);
 int touch(char * /*mypath*/);
 int daemon(int nochdir, int noclose);
@@ -137,18 +139,25 @@ main(int argc, char *argv[])
 	char *workdir = NULL;
 	char dbfile[] = "/var/db/cbsdtaskd.sqlite";
 	char *dbpath = NULL;
+	size_t dbpathlen;
 
 	if ((workdir = getenv("workdir")) == NULL) {
 		printf("cbsd: No workdir defined\n");
 		exit(1);
 	}
 
-	dbpath = malloc(strlen(workdir) + strlen(dbfile) + 1);
-	sprintf(dbpath, "%s%s", workdir, dbfile);
+	dbpathlen = strlen(workdir) + strlen(dbfile) + 1;
+	dbpath = malloc(dbpathlen);
+	if (dbpath == NULL) {
+		err(1, "malloc");
+	}
+	snprintf(dbpath, dbpathlen, "%s%s", workdir, dbfile);
 
 	ppidfile = pidfile = user = NULL;
 
-	while ((ch = getopt(argc, argv, "u:")) != -1) {
+	/* POSIX mode ('+'): stop at the first non-option, so that
+	 * options of the wrapped command are not eaten by getopt. */
+	while ((ch = getopt(argc, argv, "+u:")) != -1) {
 		switch (ch) {
 		case 'u':
 			user = optarg;
@@ -272,7 +281,6 @@ main(int argc, char *argv[])
 #ifdef MADV_PROTECT
 		(void)madvise(NULL, 0, MADV_PROTECT);
 #endif
-	restart:
 		/*
 		 * Spawn a child to exec the command, so in the parent
 		 * we could wait for it to exit and remove pidfile.
@@ -317,16 +325,18 @@ main(int argc, char *argv[])
 					touch(dbpath);
 				}
 			}
+			pclose(fp);
 		} else {
 			err(1, "%s", argv[0]);
 		}
 	}
 
 	setproctitle("%s[%d]", argv[0], pid);
-//	if (wait_child(pid, &mask) == 0 && restart) {
-//		sleep(1);
-//		goto restart;
-//	}
+	/*
+	 * Restart support is disabled for now: the child runs once and
+	 * the supervisor exits. To re-enable, restore:
+	 * if (wait_child(pid, &mask) == 0 && restart) { sleep(1); goto restart; }
+	 */
 exit:
 	pidfile_remove(pfh);
 	pidfile_remove(ppfh);
@@ -413,14 +423,8 @@ touch(char *mypath)
 {
 	struct stat sb;
 	struct timeval tv[2];
-	int (*stat_f)(const char *, struct stat *);
-	int (*utimes_f)(const char *, const struct timeval *);
 	int fd;
-	int rval = 0;
-	char *p;
 
-	stat_f = stat;
-	utimes_f = utimes;
 	if (gettimeofday(&tv[0], NULL) == -1) {
 		err(1, "gettimeofday");
 	}
@@ -429,37 +433,28 @@ touch(char *mypath)
 	tv[1] = tv[0];
 
 	/* See if the file exists. */
-	if (stat_f(mypath, &sb) != 0) {
+	if (stat(mypath, &sb) != 0) {
 		if (errno != ENOENT) {
-			rval = 1;
 			warn("%s", mypath);
-			return 1;
+			return (1);
 		}
 		/* Create the file. */
 		fd = _open(mypath, O_WRONLY | O_CREAT, DEFFILEMODE);
-		if (fd == -1 || fstat(fd, &sb) || _close(fd)) {
-			rval = 1;
+		if (fd == -1 || fstat(fd, &sb) != 0 || _close(fd) != 0) {
 			warn("%s", mypath);
-			return 1;
+			return (1);
 		}
 	}
 
-	/* Try utimes(2). */
-	if (!utimes_f(mypath, tv)) {
-		return 1;
-	}
-
 	/*
-	 * System V and POSIX 1003.1 require that a NULL argument
-	 * set the access/modification times to the current time.
-	 * The permission checks are different, too, in that the
-	 * ability to write the file is sufficient.  Take a shot.
+	 * Try utimes(2) with the saved times, then a NULL argument:
+	 * System V and POSIX 1003.1 set the access/modification
+	 * times to the current time then, with write-only checks.
 	 */
-	if (!utimes_f(mypath, NULL)) {
-		return 1;
+	if (utimes(mypath, tv) != 0 && utimes(mypath, NULL) != 0) {
+		warn("%s", mypath);
+		return (1);
 	}
 
-	rval = 1;
-	warn("%s", mypath);
-	return (rval);
+	return (0);
 }
