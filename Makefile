@@ -340,6 +340,19 @@ install:
 	@$(call CBSD_INSTALL_ONE,misc/src/logd/cbsdlogctl,misc/cbsdlogctl)
 	@if [ -f misc/x86-cpu-cap ]; then $(call CBSD_INSTALL_ONE,misc/x86-cpu-cap); fi
 	$(MAKE) -C share/bsdconfig/cbsd install PREFIX=$(PREFIX) DESTDIR=$(DESTDIR)
+ifeq ($(OSTYPE),Linux)
+	unitdir=/usr/lib/systemd/system; \
+	if [ -d /lib/systemd/system ] && [ ! -d /usr/lib/systemd/system ]; then \
+		unitdir=/lib/systemd/system; \
+	fi; \
+	$(MKDIR) -p $(DESTDIR)$$unitdir $(DESTDIR)/etc/default; \
+	for u in cbsdd cbsdlogd cbsdrsyncd; do \
+		$(INSTALL) -m 644 share/examples/systemd/$$u.service $(DESTDIR)$$unitdir/$$u.service; \
+	done; \
+	if [ ! -e $(DESTDIR)/etc/default/cbsd ]; then \
+		$(INSTALL) -m 644 share/examples/systemd/cbsd.default $(DESTDIR)/etc/default/cbsd; \
+	fi
+endif
 
 bump:
 # check if version has "a" postfix

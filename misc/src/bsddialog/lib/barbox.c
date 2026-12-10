@@ -166,7 +166,10 @@ bsddialog_gauge(struct bsddialog_conf *conf, const char *text, int rows,
 			break;
 
 		while (true) {
-			fscanf(input, "%s", inputbuf);
+			if (fscanf(input, "%s", inputbuf) != 1) {
+				mainloop = false;
+				break;
+			}
 			if (strcmp(inputbuf, end) == 0) {
 				mainloop = false;
 				break;
@@ -176,12 +179,16 @@ bsddialog_gauge(struct bsddialog_conf *conf, const char *text, int rows,
 		}
 		if (mainloop == false)
 			break;
-		fscanf(input, "%d", &perc);
+		if (fscanf(input, "%d", &perc) != 1)
+			break;
 		perc = MIN(perc, 100);
 		pntext = &ntext[0];
 		ntext[0] = '\0';
 		while (true) {
-			fscanf(input, "%s", inputbuf);
+			if (fscanf(input, "%s", inputbuf) != 1) {
+				mainloop = false;
+				break;
+			}
 			if (strcmp(inputbuf, end) == 0) {
 				mainloop = false;
 				break;

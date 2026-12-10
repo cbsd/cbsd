@@ -1573,6 +1573,43 @@ post_message()
 	${ECHO}
 }
 
+# Ubuntu analog of rc.d: drop the units in place and keep
+# /etc/default/cbsd aligned with workdir. A unit that still has the
+# old %%CBSD_WORKDIR%% sample is replaced.
+install_systemd_units()
+{
+	local _unitdir _unit _src _dst _defsrc _defdst
+
+	if [ -d /usr/lib/systemd/system ]; then
+		_unitdir="/usr/lib/systemd/system"
+	elif [ -d /lib/systemd/system ]; then
+		_unitdir="/lib/systemd/system"
+	else
+		echo "no systemd unit directory, skip"
+		return 1
+	fi
+
+	for _unit in cbsdd cbsdlogd cbsdrsyncd; do
+		_src="${CIX_DISTDIR}/share/examples/systemd/${_unit}.service"
+		_dst="${_unitdir}/${_unit}.service"
+		[ -r "${_src}" ] || continue
+		if [ ! -r "${_dst}" ] || ${GREP_CMD} -q '%%CBSD_WORKDIR%%' "${_dst}" 2>/dev/null; then
+			${INSTALL_CMD} -m 644 "${_src}" "${_dst}"
+		elif [ "${_unit}" = "cbsdd" ] && ! ${GREP_CMD} -q '^Requires=cbsdlogd\.service$' "${_dst}" 2>/dev/null; then
+			${INSTALL_CMD} -m 644 "${_src}" "${_dst}"
+		fi
+	done
+
+	_defsrc="${CIX_DISTDIR}/share/examples/systemd/cbsd.default"
+	_defdst="/etc/default/cbsd"
+	if [ ! -r "${_defdst}" ] && [ -r "${_defsrc}" ]; then
+		${INSTALL_CMD} -m 644 "${_defsrc}" "${_defdst}"
+	fi
+	${TOUCH_CMD} "${_defdst}"
+	${CIX_DISTDIR}/misc/updateconf "${_defdst}" cbsd_workdir="${workdir}" workdir="${workdir}"
+	return 0
+}
+
 ############ start locking section #############
 start()
 {
@@ -1706,6 +1743,15 @@ EOF
 
 	SYSTEMCTL_CMD=$(command -v systemctl 2>/dev/null)
 
+	if [ "${platform}" = "Linux" ] && [ -n "${SYSTEMCTL_CMD}" ]; then
+		if install_systemd_units; then
+			${SYSTEMCTL_CMD} daemon-reload >/dev/null 2>&1 || true
+			# cbsdlogd is always on. cbsdd stays behind the startup question.
+			${SYSTEMCTL_CMD} enable cbsdlogd.service
+			${SYSTEMCTL_CMD} start cbsdlogd.service >/dev/null 2>&1 || true
+		fi
+	fi
+
 	if [ $( ${GREP_CMD} ^cbsdd_enable= /etc/rc.conf ${workdir}/rc.conf 2>/dev/null | ${WC_CMD} -l ) = 0 ]; then
 		case "${platform}" in
 			Linux)
@@ -1727,10 +1773,7 @@ EOF
 					Linux)
 						if [ -z "${SYSTEMCTL_CMD}" ]; then
 							echo "no systemctl, skip"
-						elif [ ! -d "/lib/systemd/system" ]; then
-							echo "no /lib/systemd/system, skip"
 						else
-							[ ! -r /lib/systemd/system/cbsdd.service ] && ${SED_CMD} -e "s:%%CBSD_WORKDIR%%:${cbsd_workdir}:g" -e "s:%%CIX_DISTDIR%%:${CIX_DISTDIR}:g" ${CIX_DISTDIR}/share/examples/systemd/cbsdd.service > /lib/systemd/system/cbsdd.service
 							${SYSTEMCTL_CMD} enable cbsdd.service
 						fi
 						;;
@@ -1749,15 +1792,12 @@ EOF
 	else
 		if [ "${platform}" = "Linux" ]; then
 			if [ -z "${SYSTEMCTL_CMD}" ]; then
-					echo "no systemctl, skip"
+				echo "no systemctl, skip"
 			else
-				[ ! -r /lib/systemd/system/cbsdd.service ] && ${SED_CMD} -e "s:%%CBSD_WORKDIR%%:${cbsd_workdir}:g" -e "s:%%CIX_DISTDIR%%:${CIX_DISTDIR}:g" ${CIX_DISTDIR}/share/examples/systemd/cbsdd.service > /lib/systemd/system/cbsdd.service
-				if [ -n "${cbsdd_enable}" ]; then
-					if [ "${cbsdd_enable}" = "YES" ]; then
-						_cbsd_enable=1
-					else
-						_cbsd_enable=1
-					fi
+				if [ "${cbsdd_enable}" = "YES" ]; then
+					_cbsd_enable=1
+				elif [ -n "${cbsdd_enable}" ]; then
+					_cbsd_enable=0
 				else
 					_cbsd_enable="${initenv_modify_rcconf_cbsd_enable}"
 				fi
