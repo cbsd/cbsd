@@ -292,7 +292,13 @@ if [ -z "${BASEDIR}" ]; then
 		err 1 "ccreate: basejail still not found after build: ${base}"
 	echo "[+] basejail ready: ${BASEDIR}"
 fi
-cgroup_set "${jname}" "base" "${BASEDIR##*/}"
+# EAV rows are batched below (one sqlite transaction for all defaults)
+capture _eavfile ${MKTEMP_CMD} "${workdir}/tmp/cgroup-eav.XXXXXX"
+if [ -z "${_eavfile}" ]; then
+	${MKDIR_CMD} -p "${workdir}/tmp"
+	capture _eavfile ${MKTEMP_CMD} "${workdir}/tmp/cgroup-eav.XXXXXX"
+fi
+echo "base|${BASEDIR##*/}" >> "${_eavfile}"
 mkdir -p "${workdir}/jails" "${workdir}/jails-data" "${workdir}/jails-system" "${_jdir}"
 if [ "${NEWLAYOUT}" = "1" ]; then
 	mkdir -p "${_jdir}/upper" "${_jdir}/work" "${_jdir}/merged" "${_jdir}/meta"
@@ -306,11 +312,13 @@ fi
 	[ "${NEWLAYOUT}" != "1" ] && upper="${path}/upper"
 	echo "[+] overlay: lower=${BASEDIR}, upper=${upper}"
 
-# register default tunables in the EAV store
+# register default tunables in the EAV store (batched: one cbsdsqlrw
+# transaction for all rows instead of a WAL commit per cgroup_set)
 for _key in ${CGARG}; do
 	capture _def carg_default "${_key}"
-	[ -n "${_def}" ] && cgroup_set "${jname}" "${_key}" "${_def}"
+	[ -n "${_def}" ] && echo "${_key}|${_def}" >> "${_eavfile}"
 done
+cgroup_set_many "${jname}" "${_eavfile}"
 
 # apply tunables from jconf ( dotted keys collected above ) and from
 # unknown key=value command line args ( pass-through, LXC style );
@@ -380,11 +388,13 @@ if [ -n "${_cgtunefile}" ] && [ -s "${_cgtunefile}" ]; then
 	while IFS= read -r _pair; do
 		_key=${_pair%%=*}
 		_val=${_pair#*=}
-		cgroup_set "${jname}" "${_key}" "${_val}"
+		echo "${_key}|${_val}" >> "${_eavfile}"
 		echo "[+] tunable ${_key}=\"${_val}\""
 	done < "${_cgtunefile}"
 fi
 ${RM_CMD} -f "${_cgtunefile}"
+cgroup_set_many "${jname}" "${_eavfile}"
+${RM_CMD} -f "${_eavfile}"
 trap "" HUP INT ABRT BUS TERM EXIT
 
 # vnet=1 (jail vnet= compatibility) is an alias for net.mode=exclusive:

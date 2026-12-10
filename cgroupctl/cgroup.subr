@@ -79,6 +79,24 @@ cgroup_set()
 	cbsdsqlrw ${CGROUP_DB} "INSERT INTO ${CGROUP_TABLE} (jname,key,value) VALUES ('${1}','${2}','${_val}') ON CONFLICT(jname,key) DO UPDATE SET value=excluded.value"
 }
 
+# cgroup_set_many <jname> <pairsfile>
+# Batch EAV insert: one cbsdsqlrw (one WAL commit) for many rows. Each
+# cgroup_set() call costs a commit (~0.15s), and ccreate writes ~10
+# default tunables at create time. Pairs file: "key|value" per line,
+# same SQL quoting behavior (none) as cgroup_set().
+cgroup_set_many()
+{
+	local _jname="$1" _file="$2" _values= _pair= _key= _val=
+
+	[ -s "${_file}" ] || return 0
+	while IFS='|' read -r _key _val; do
+		[ -z "${_key}" ] && continue
+		_values="${_values:+${_values},}('${_jname}','${_key}','${_val}')"
+	done < "${_file}"
+	[ -n "${_values}" ] || return 0
+	cbsdsqlrw ${CGROUP_DB} "INSERT INTO ${CGROUP_TABLE} (jname,key,value) VALUES ${_values} ON CONFLICT(jname,key) DO UPDATE SET value=excluded.value"
+}
+
 # carg_bytes <value>: convert size suffix (k/m/g/t, case-insensitive)
 # to bytes for cgroupfs writes; pass 'max' and plain numbers through
 carg_bytes()
